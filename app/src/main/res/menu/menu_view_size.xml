@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+      xmlns:app="http://schemas.android.com/apk/res-auto">
+    <item
+        android:id="@+id/action_view_size"
+        android:title="@string/action_view_size"
+        app:showAsAction="never">
+        <menu>
+            <group
+                android:id="@+id/group_view_size"
+                android:checkableBehavior="single">
+                <item
+                    android:id="@+id/action_view_size_list_small"
+                    android:title="@string/view_size_list_small"/>
+                <item
+                    android:id="@+id/action_view_size_list_medium"
+                    android:title="@string/view_size_list_medium"/>
+                <item
+                    android:id="@+id/action_view_size_list_large"
+                    android:title="@string/view_size_list_large"/>
+                <item
+                    android:id="@+id/action_view_size_grid_small"
+                    android:title="@string/view_size_grid_small"/>
+                <item
+                    android:id="@+id/action_view_size_grid_medium"
+                    android:title="@string/view_size_grid_medium"/>
+                <item
+                    android:id="@+id/action_view_size_grid_large"
+                    android:title="@string/view_size_grid_large"/>
+            </group>
+        </menu>
+    </item>
+</menu>
