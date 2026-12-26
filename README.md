@@ -91,6 +91,27 @@ flowchart TD
 > [!NOTE]
 > **ABI & Platform Support:** The `v1.4.3` release ships **`arm64-v8a` only** (`minSdk 26` / `targetSdk 36`, Android 8.0–16); no `armeabi-v7a` (32-bit) binary is included. Native 16 KB page-size alignment for Android 15/16+ devices has not yet been verified for this build.
 
+## Building from Source
+
+### Prerequisites
+- **JDK 21** (e.g., Eclipse Temurin 21)
+- **Android SDK** (`minSdk 26`, `targetSdk 36`)
+- **NDK** `30.0.16248370` & **CMake** `4.4.5`
+- **Native/codec deps** (automatically handled by the repo & Gradle): `libsoxr` is vendored in `third_party/soxr/`, FFmpeg decoding uses `org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1`, and metadata reading uses `TagLib`.
+
+### Build Commands
+Debug build (`arm64-v8a` only):
+```sh
+sh gradlew :app:assembleFdroidDebug -PdevArm64Only=true
+```
+
+Signed release build (`arm64-v8a` only; requires your own `keystore.properties` and `.jks` file in the repo root, both gitignored):
+```sh
+sh gradlew :app:assembleFdroidRelease -PdevArm64Only=true -x lintVitalAnalyzeFdroidRelease -x lintVitalFdroidRelease
+```
+
+The output APK is written to `app/build/outputs/apk/fdroid/release/` (or `debug/`).
+
 ## Credits
 
 <p align="left">
