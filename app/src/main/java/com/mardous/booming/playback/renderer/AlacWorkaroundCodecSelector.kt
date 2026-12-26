@@ -31,6 +31,11 @@ class AlacWorkaroundCodecSelector : MediaCodecSelector {
         requiresSecureDecoder: Boolean,
         requiresTunnelingDecoder: Boolean
     ): List<MediaCodecInfo> {
+        // Skip platform MediaCodec for FLAC so ExoPlayer falls back to the bundled FFmpeg
+        // decoder (avoids 24-bit 48 kHz decode failures and 16-bit stutter on Android 8.1 / API 27).
+        if (mimeType.equals(MimeTypes.AUDIO_FLAC, ignoreCase = true)) {
+            return emptyList()
+        }
         return MediaCodecSelector.DEFAULT.getDecoderInfos(
             mimeType,
             requiresSecureDecoder,

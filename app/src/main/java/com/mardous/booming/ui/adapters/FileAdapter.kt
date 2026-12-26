@@ -28,12 +28,16 @@ import androidx.appcompat.content.res.AppCompatResources
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.fragment.app.FragmentActivity
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil3.load
+import coil3.request.allowHardware
+import coil3.request.crossfade
 import com.mardous.booming.R
 import com.mardous.booming.coil.DEFAULT_SONG_IMAGE
 import com.mardous.booming.coil.placeholderDrawableRes
+import com.mardous.booming.coil.util.CoverThumbCache
 import com.mardous.booming.core.model.action.SongClickBehavior
 import com.mardous.booming.core.model.filesystem.FileSystemItem
 import com.mardous.booming.core.model.filesystem.StorageDevice
@@ -64,6 +68,7 @@ class FileAdapter(
 ) : AbsMultiSelectAdapter<FileAdapter.ViewHolder, FileSystemItem>(activity, R.menu.menu_media_selection) {
 
     private var attachedRecyclerView: RecyclerView? = null
+    private val iconDrawableCache = HashMap<Int, Drawable?>()
 
     var files: List<FileSystemItem> = files
         private set
@@ -95,14 +100,15 @@ class FileAdapter(
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val file = files[position]
+        val viewType = getItemViewType(position)
         val isChecked = isChecked(file)
         holder.isActivated = isChecked
-        holder.menu?.isGone = isChecked || getItemViewType(position) == VIEW_TYPE_OTHER
+        holder.menu?.isGone = isChecked || viewType == VIEW_TYPE_OTHER
         holder.play?.isGone = true
         holder.title?.text = getFileTitle(file)
         holder.text?.text = getFileText(holder, file)
         when {
-            getItemViewType(position) == VIEW_TYPE_SONG -> {
+            viewType == VIEW_TYPE_SONG -> {
                 val isCompactGrid = (attachedRecyclerView?.layoutManager as? GridLayoutManager)
                     ?.spanCount?.let { it >= 4 } == true
                 AudioFormatBadgeResolver.bind(holder.formatBadge, file as Song, compact = isCompactGrid)
@@ -110,25 +116,24 @@ class FileAdapter(
                     setPadding(0, 0, 0, 0)
                     imageTintList = null
                     load(file) {
+                        size(CoverThumbCache.BUCKET_LIST)
+                        crossfade(false)
+                        allowHardware(true)
                         placeholderDrawableRes(holder.itemView.context, DEFAULT_SONG_IMAGE)
                     }
                 }
             }
             file is Folder -> {
                 AudioFormatBadgeResolver.clear(holder.formatBadge)
-                val coverSong = findFirstSong(file)
-                if (coverSong != null) {
-                    holder.image?.apply {
-                        setPadding(0, 0, 0, 0)
-                        imageTintList = null
-                        load(coverSong) {
-                            placeholderDrawableRes(holder.itemView.context, R.drawable.ic_folder_24dp)
-                        }
-                    }
-                } else {
-                    holder.image?.apply {
-                        setImageDrawable(getFileIcon(holder, file))
-                        useAsIcon()
+                holder.image?.apply {
+                    setPadding(0, 0, 0, 0)
+                    imageTintList = null
+                    // Resolved recursively off main thread by FolderCoverFetcher + FolderCoverResolver.
+                    load(file) {
+                        size(CoverThumbCache.BUCKET_LIST)
+                        crossfade(false)
+                        allowHardware(true)
+                        placeholderDrawableRes(holder.itemView.context, R.drawable.ic_folder_24dp)
                     }
                 }
             }
@@ -147,24 +152,9 @@ class FileAdapter(
         super.onViewRecycled(holder)
     }
 
-    private fun findFirstSong(folder: Folder, maxDepth: Int = 3): Song? {
-        if (maxDepth < 0) return null
-        folder.musicFiles.firstOrNull { it is Song }?.let { return it as Song }
-        for (child in folder.musicFiles) {
-            if (child is Folder) {
-                findFirstSong(child, maxDepth - 1)?.let { return it }
-            }
-        }
-        return null
-    }
-
     private fun getFileTitle(file: FileSystemItem): CharSequence {
         return if (file is Song) {
-            if (sortMode.selectedKey == SortKey.FileName) {
-                file.fileName
-            } else {
-                file.title
-            }
+            file.title.ifBlank { file.fileName }
         } else {
             file.fileName
         }
@@ -194,10 +184,10 @@ class FileAdapter(
             is StorageDevice -> file.iconRes
             else -> R.drawable.ic_folder_24dp
         }
-        if (iconRes != 0) {
-            return AppCompatResources.getDrawable(holder.itemView.context, iconRes)
+        if (iconRes == 0) return null
+        return iconDrawableCache.getOrPut(iconRes) {
+            AppCompatResources.getDrawable(holder.itemView.context, iconRes)
         }
-        return null
     }
 
     override fun getItemCount(): Int = files.size
@@ -227,14 +217,59 @@ class FileAdapter(
 
     @SuppressLint("NotifyDataSetChanged")
     fun submitList(files: List<FileSystemItem>, sortMode: FileSortMode) {
+        val oldFiles = this.files
+        val sortChanged = this.sortMode != sortMode
+        if (!sortChanged && oldFiles === files) {
+            return
+        }
         this.files = files
         this.sortMode = sortMode
-        notifyDataSetChanged()
+        if (oldFiles.isEmpty() || files.isEmpty() || sortChanged) {
+            notifyDataSetChanged()
+            return
+        }
+        if (oldFiles.size == files.size && sameFileListContents(oldFiles, files)) {
+            return
+        }
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize(): Int = oldFiles.size
+            override fun getNewListSize(): Int = files.size
+            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                val a = oldFiles[oldItemPosition]
+                val b = files[newItemPosition]
+                return a.javaClass == b.javaClass && a.fileId == b.fileId && a.filePath == b.filePath
+            }
+            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                val a = oldFiles[oldItemPosition]
+                val b = files[newItemPosition]
+                return a.fileName == b.fileName && a.fileDateModified == b.fileDateModified &&
+                    ((a as? Folder)?.musicFiles?.size == (b as? Folder)?.musicFiles?.size)
+            }
+        })
+        diff.dispatchUpdatesTo(this)
+    }
+
+    private fun sameFileListContents(aList: List<FileSystemItem>, bList: List<FileSystemItem>): Boolean {
+        for (i in aList.indices) {
+            val a = aList[i]
+            val b = bList[i]
+            if (a.javaClass != b.javaClass || a.fileId != b.fileId || a.filePath != b.filePath) return false
+            if (a.fileName != b.fileName || a.fileDateModified != b.fileDateModified) return false
+            if ((a as? Folder)?.musicFiles?.size != (b as? Folder)?.musicFiles?.size) return false
+        }
+        return true
     }
 
     inner class ViewHolder(itemView: View, itemViewType: Int) : MediaEntryViewHolder(itemView) {
-        private val currentFile: FileSystemItem
-            get() = files[bindingAdapterPosition]
+        private val currentFile: FileSystemItem?
+            get() {
+                val position = bindingAdapterPosition
+                return if (position != RecyclerView.NO_POSITION && position in files.indices) {
+                    files[position]
+                } else {
+                    null
+                }
+            }
 
         private val filePopupMenuResource: Int
             get() = when (itemViewType) {
@@ -244,15 +279,19 @@ class FileAdapter(
             }
 
         override fun onClick(view: View) {
+            val position = bindingAdapterPosition
+            if (position == RecyclerView.NO_POSITION || position !in files.indices) return
             if (isInQuickSelectMode) {
-                toggleChecked(bindingAdapterPosition)
+                toggleChecked(position)
             } else {
-                callback?.fileClick(currentFile)
+                callback?.fileClick(files[position])
             }
         }
 
         override fun onLongClick(view: View): Boolean {
-            toggleChecked(bindingAdapterPosition)
+            val position = bindingAdapterPosition
+            if (position == RecyclerView.NO_POSITION || position !in files.indices) return false
+            toggleChecked(position)
             return true
         }
 
@@ -269,7 +308,8 @@ class FileAdapter(
                     }
 
                     override fun onMenuItemClick(item: MenuItem): Boolean {
-                        return callback?.fileMenuItemClick(currentFile, item) == true
+                        val file = currentFile ?: return false
+                        return callback?.fileMenuItemClick(file, item) == true
                     }
                 })
             }

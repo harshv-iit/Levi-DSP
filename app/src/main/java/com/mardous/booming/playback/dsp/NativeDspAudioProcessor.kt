@@ -94,6 +94,9 @@ class NativeDspAudioProcessor(
     @Volatile
     private var pendingReverbFlush: Boolean = false
 
+    @Volatile
+    private var loggedOutFramesClamp: Boolean = false
+
     val currentTrackReplayGainDb: Float
         get() = Float.fromBits(replayGainDbBits.get())
 
@@ -494,7 +497,7 @@ class NativeDspAudioProcessor(
         // Worst-case output estimate for this input buffer.
         val ratio = TARGET_SAMPLE_RATE.toDouble() / inputAudioFormat.sampleRate.toDouble()
         val estimatedOutFrames = ceil(totalInFrames * ratio).toInt() + 256
-        val outputBuffer = replaceOutputBuffer(estimatedOutFrames * outBytesPerFrame)
+        var outputBuffer = replaceOutputBuffer(estimatedOutFrames * outBytesPerFrame)
 
         var framesLeft = totalInFrames
         while (framesLeft > 0) {
@@ -511,12 +514,27 @@ class NativeDspAudioProcessor(
                 outDirectBuffer,
                 outCapFrames
             )
-            if (outFrames > 0) {
+            if (outFrames > outCapFrames && !loggedOutFramesClamp) {
+                loggedOutFramesClamp = true
+                Log.w(
+                    TAG,
+                    "queueInput: clamping outFrames=$outFrames to outCapFrames=$outCapFrames"
+                )
+            }
+            val safeOutFrames = outFrames.coerceIn(0, outCapFrames)
+            if (safeOutFrames > 0) {
+                val neededBytes = safeOutFrames * outBytesPerFrame
+                if (outputBuffer.remaining() < neededBytes) {
+                    outputBuffer = growOutputBuffer(outputBuffer, neededBytes)
+                }
+                val sampleCount = safeOutFrames * channels
+                outDirectBuffer.position(0)
+                outDirectBuffer.limit(sampleCount * 4)
                 writeOutputFromFloat32(
                     outDirectBuffer,
                     outputBuffer,
                     configuredOutputEncoding,
-                    outFrames * channels
+                    sampleCount
                 )
             }
             framesLeft -= chunkInFrames
@@ -539,28 +557,54 @@ class NativeDspAudioProcessor(
             outDirectBuffer.clear()
             val drainedFrames = nativeDrain(handle, outDirectBuffer, outCapFrames)
             if (drainedFrames <= 0) break
+            if (drainedFrames > outCapFrames && !loggedOutFramesClamp) {
+                loggedOutFramesClamp = true
+                Log.w(
+                    TAG,
+                    "onQueueEndOfStream: clamping drainedFrames=$drainedFrames to outCapFrames=$outCapFrames"
+                )
+            }
+            val safeDrainedFrames = drainedFrames.coerceIn(0, outCapFrames)
+            if (safeDrainedFrames == 0) continue
 
-            val target = outputBuffer ?: replaceOutputBuffer(outCapFrames * outBytesPerFrame).also {
+            val neededBytes = safeDrainedFrames * outBytesPerFrame
+            var target = outputBuffer ?: replaceOutputBuffer(maxOf(outCapFrames * outBytesPerFrame, neededBytes)).also {
                 outputBuffer = it
             }
-            val neededBytes = drainedFrames * outBytesPerFrame
             if (target.remaining() < neededBytes) {
-                val expanded = replaceOutputBuffer(target.position() + neededBytes)
-                target.flip()
-                expanded.put(target)
-                outputBuffer = expanded
+                target = growOutputBuffer(target, neededBytes)
+                outputBuffer = target
             }
+            val sampleCount = safeDrainedFrames * channels
+            outDirectBuffer.position(0)
+            outDirectBuffer.limit(sampleCount * 4)
             writeOutputFromFloat32(
                 outDirectBuffer,
-                outputBuffer!!,
+                target,
                 configuredOutputEncoding,
-                drainedFrames * channels
+                sampleCount
             )
-            totalDrained += drainedFrames
+            totalDrained += safeDrainedFrames
         }
         if (totalDrained > 0) {
             outputBuffer?.flip()
         }
+    }
+
+    /**
+     * Safely expands the BaseAudioProcessor-owned output buffer while preserving already-written
+     * bytes. Copying through a ByteArray avoids any self-copy IllegalArgumentException if
+     * BaseAudioProcessor reuses the same ByteBuffer instance.
+     */
+    private fun growOutputBuffer(current: ByteBuffer, neededBytes: Int): ByteBuffer {
+        val prevBytes = ByteArray(current.position())
+        current.flip()
+        current.get(prevBytes)
+        val doubledCap = current.capacity().toLong().times(2L)
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val grown = replaceOutputBuffer(maxOf(prevBytes.size + neededBytes, doubledCap))
+        grown.put(prevBytes)
+        return grown
     }
 
     override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
@@ -695,11 +739,18 @@ class NativeDspAudioProcessor(
             }
 
             C.ENCODING_PCM_16BIT -> {
-                for (i in 0 until sampleCount) {
-                    val lo = src.get().toInt() and 0xFF
-                    val hi = src.get().toInt() and 0xFF
-                    val s = ((hi shl 8) or lo).toShort()
-                    dst.putFloat(s / 32768.0f)
+                val prevOrder = src.order()
+                if (prevOrder != ByteOrder.LITTLE_ENDIAN) {
+                    src.order(ByteOrder.LITTLE_ENDIAN)
+                }
+                try {
+                    for (i in 0 until sampleCount) {
+                        dst.putFloat(src.getShort() / 32768.0f)
+                    }
+                } finally {
+                    if (prevOrder != ByteOrder.LITTLE_ENDIAN) {
+                        src.order(prevOrder)
+                    }
                 }
             }
 
@@ -734,16 +785,25 @@ class NativeDspAudioProcessor(
         sampleCount: Int
     ) {
         src.position(0)
+        src.limit(sampleCount * 4)
         if (outEncoding == C.ENCODING_PCM_FLOAT) {
-            src.limit(sampleCount * 4)
             dst.put(src)
         } else {
-            for (i in 0 until sampleCount) {
-                val sample = src.getFloat().coerceIn(-1.0f, 1.0f)
-                val v = (sample * 32768.0f).roundToInt()
-                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                dst.put((v and 0xFF).toByte())
-                dst.put(((v shr 8) and 0xFF).toByte())
+            val prevOrder = dst.order()
+            if (prevOrder != ByteOrder.LITTLE_ENDIAN) {
+                dst.order(ByteOrder.LITTLE_ENDIAN)
+            }
+            try {
+                for (i in 0 until sampleCount) {
+                    val sample = src.getFloat().coerceIn(-1.0f, 1.0f)
+                    val v = (sample * 32768.0f).roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    dst.putShort(v.toShort())
+                }
+            } finally {
+                if (prevOrder != ByteOrder.LITTLE_ENDIAN) {
+                    dst.order(prevOrder)
+                }
             }
         }
     }

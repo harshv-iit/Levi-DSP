@@ -175,8 +175,9 @@ class EqualizerManager(
             .flowOn(Dispatchers.Main)
             .launchIn(eqScope)
 
-        soundSettings.map { it.replayGain }
-            .filterNot { it == ReplayGainState.Unspecified }
+        soundSettings
+            .filterNot { it == SoundSettings.Unspecified }
+            .map { it.replayGain }
             .onEach { state ->
                 if (nativeDspProcessor.isNativeDspActive) {
                     nativeDspProcessor.configureReplayGain(

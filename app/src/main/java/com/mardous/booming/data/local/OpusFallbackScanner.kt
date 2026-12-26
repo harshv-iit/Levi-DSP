@@ -17,13 +17,17 @@
 
 package com.mardous.booming.data.local
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.kyant.taglib.TagLib
 import com.mardous.booming.data.model.Album
 import com.mardous.booming.data.model.Song
@@ -76,8 +80,47 @@ object OpusFallbackScanner {
     private val syntheticById = ConcurrentHashMap<Long, Song>()
     private val syntheticByCanonicalPath = ConcurrentHashMap<String, Song>()
 
+    private val scanLock = Any()
+
     @Volatile
     private var cacheLoaded = false
+
+    @Volatile
+    private var scanCompletedOnce = false
+
+    @Volatile
+    private var lastFilterFingerprint: String? = null
+
+    val cachedCount: Int
+        get() = syntheticById.size
+
+    fun hasScanLatched(): Boolean = scanCompletedOnce && syntheticById.isNotEmpty()
+
+    fun hasStorageReadPermission(context: Context): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun invalidate() {
+        scanCompletedOnce = false
+        lastFilterFingerprint = null
+    }
+
+    private fun buildFilterFingerprint(
+        whitelistEnabled: Boolean,
+        whitelistedPaths: List<String>,
+        blacklistEnabled: Boolean,
+        blacklistedPaths: List<String>,
+        minimumDurationSec: Int
+    ): String {
+        val wl = if (whitelistEnabled) whitelistedPaths.sorted().joinToString("\n") else ""
+        val bl = if (blacklistEnabled) blacklistedPaths.sorted().joinToString("\n") else ""
+        return "$whitelistEnabled|$wl|$blacklistEnabled|$bl|$minimumDurationSec"
+    }
 
     fun findById(songId: Long): Song? {
         if (songId > Song.SYNTHETIC_OPUS_ID_MAX) return null
@@ -150,6 +193,77 @@ object OpusFallbackScanner {
         return filePath == cleanRoot || filePath.startsWith("$cleanRoot/")
     }
 
+    fun ensureScanned(
+        context: Context,
+        mediaStoreSongsProvider: () -> List<Song>,
+        whitelistEnabled: Boolean,
+        whitelistedPaths: List<String>,
+        blacklistEnabled: Boolean,
+        blacklistedPaths: List<String>,
+        minimumDurationSec: Int
+    ) {
+        val filterFingerprint = buildFilterFingerprint(
+            whitelistEnabled = whitelistEnabled,
+            whitelistedPaths = whitelistedPaths,
+            blacklistEnabled = blacklistEnabled,
+            blacklistedPaths = blacklistedPaths,
+            minimumDurationSec = minimumDurationSec
+        )
+        if (scanCompletedOnce && lastFilterFingerprint == filterFingerprint && syntheticById.isNotEmpty()) {
+            return
+        }
+        if (!hasStorageReadPermission(context)) {
+            return
+        }
+        synchronized(scanLock) {
+            if (scanCompletedOnce && lastFilterFingerprint == filterFingerprint && syntheticById.isNotEmpty()) {
+                return
+            }
+            scanAndMerge(
+                context = context,
+                mediaStoreSongs = mediaStoreSongsProvider(),
+                whitelistEnabled = whitelistEnabled,
+                whitelistedPaths = whitelistedPaths,
+                blacklistEnabled = blacklistEnabled,
+                blacklistedPaths = blacklistedPaths,
+                minimumDurationSec = minimumDurationSec
+            )
+        }
+    }
+
+    private fun mergeWithCached(
+        mediaStoreSongs: List<Song>,
+        cached: List<Song>,
+        whitelistEnabled: Boolean,
+        whitelistedPaths: List<String>,
+        blacklistEnabled: Boolean,
+        blacklistedPaths: List<String>,
+        minimumDurationSec: Int
+    ): List<Song> {
+        val seen = HashSet<String>(mediaStoreSongs.size * 2)
+        val out = ArrayList<Song>(mediaStoreSongs.size + cached.size)
+        for (song in mediaStoreSongs) {
+            if (song.data.isNotEmpty()) {
+                seen.add(File(song.data).getCanonicalPathSafe().ifEmpty { song.data })
+            }
+            out.add(song)
+        }
+        val minDurationMs = minimumDurationSec.coerceAtLeast(0) * 1000L
+        for (song in cached) {
+            val key = File(song.data).getCanonicalPathSafe().ifEmpty { song.data }
+            if (!isAllowedByFilters(key, whitelistEnabled, whitelistedPaths, blacklistEnabled, blacklistedPaths)) {
+                continue
+            }
+            if (minDurationMs > 0L && song.duration in 1L until minDurationMs) {
+                continue
+            }
+            if (seen.add(key)) {
+                out.add(song)
+            }
+        }
+        return out
+    }
+
     fun scanAndMerge(
         context: Context,
         mediaStoreSongs: List<Song>,
@@ -161,135 +275,215 @@ object OpusFallbackScanner {
     ): List<Song> {
         ensureCacheLoaded(context)
 
-        val existingPaths = HashSet<String>(mediaStoreSongs.size * 2)
-        for (song in mediaStoreSongs) {
-            if (song.data.isNotEmpty()) {
-                existingPaths.add(File(song.data).getCanonicalPathSafe())
+        val filterFingerprint = buildFilterFingerprint(
+            whitelistEnabled = whitelistEnabled,
+            whitelistedPaths = whitelistedPaths,
+            blacklistEnabled = blacklistEnabled,
+            blacklistedPaths = blacklistedPaths,
+            minimumDurationSec = minimumDurationSec
+        )
+
+        if (scanCompletedOnce && lastFilterFingerprint == filterFingerprint) {
+            val cached = getAllCachedSongs()
+            if (cached.isNotEmpty()) {
+                return mergeWithCached(
+                    mediaStoreSongs = mediaStoreSongs,
+                    cached = cached,
+                    whitelistEnabled = whitelistEnabled,
+                    whitelistedPaths = whitelistedPaths,
+                    blacklistEnabled = blacklistEnabled,
+                    blacklistedPaths = blacklistedPaths,
+                    minimumDurationSec = minimumDurationSec
+                )
             }
         }
 
-        val discoveredFiles = LinkedHashMap<String, File>()
-
-        // 1. Query MediaStore.Files for .opus entries that were excluded from MediaStore.Audio.Media.
-        collectFromMediaStoreFiles(context, existingPaths, discoveredFiles)
-
-        // 2. Scan active music roots (MediaStore parent dirs, whitelist dirs, standard Music/Download dirs).
-        val scanRoots = LinkedHashMap<String, Int>()
-        for (song in mediaStoreSongs) {
-            val parent = File(song.data).parentFile ?: continue
-            val key = parent.getCanonicalPathSafe()
-            val prev = scanRoots[key] ?: 0
-            if (MAX_SCAN_DEPTH_MEDIA_PARENT > prev) {
-                scanRoots[key] = MAX_SCAN_DEPTH_MEDIA_PARENT
-            }
-        }
-        if (whitelistEnabled) {
-            for (path in whitelistedPaths) {
-                val dir = File(path)
-                if (dir.isDirectory) {
-                    val key = dir.getCanonicalPathSafe()
-                    scanRoots[key] = maxOf(scanRoots[key] ?: 0, MAX_SCAN_DEPTH_WHITELIST)
-                }
-            }
-        }
-        for (volume in StorageUtil.storageVolumes) {
-            val volRoot = File(volume.filePath)
-            if (!volRoot.isDirectory) continue
-            for (sub in STANDARD_MUSIC_SUBDIRS) {
-                val dir = File(volRoot, sub)
-                if (dir.isDirectory) {
-                    val key = dir.getCanonicalPathSafe()
-                    scanRoots[key] = maxOf(scanRoots[key] ?: 0, MAX_SCAN_DEPTH_VOLUME_ROOT)
-                }
-            }
-        }
-
-        val visitedDirs = HashSet<String>()
-        for ((rootPath, maxDepth) in scanRoots) {
-            if (discoveredFiles.size >= MAX_FILES_PER_SCAN) break
-            val rootDir = File(rootPath)
-            if (!rootDir.isDirectory || isExcludedDirectory(rootDir)) continue
-            walkDir(rootDir, 0, maxDepth, visitedDirs, existingPaths, discoveredFiles)
-        }
-
-        if (discoveredFiles.isEmpty()) {
+        if (!hasStorageReadPermission(context)) {
             return mediaStoreSongs
         }
 
-        val minDurationMs = minimumDurationSec.coerceAtLeast(0) * 1000L
-        val usedIds = HashSet<Long>()
-        val fallbackSongs = ArrayList<Song>(discoveredFiles.size)
-        var cacheDirty = false
-
-        for ((canonicalPath, file) in discoveredFiles) {
-            if (!isAllowedByFilters(canonicalPath, whitelistEnabled, whitelistedPaths, blacklistEnabled, blacklistedPaths)) {
-                continue
-            }
-            val size = file.length()
-            val lastModifiedMs = file.lastModified()
-            if (size <= 0L) continue
-
-            val cached = metadataCache[canonicalPath]
-            val meta = if (cached != null && cached.fileSize == size && cached.lastModifiedMs == lastModifiedMs) {
-                cached
-            } else {
-                parseOpusMetadata(file, canonicalPath, size, lastModifiedMs).also {
-                    metadataCache[canonicalPath] = it
-                    cacheDirty = true
+        return synchronized(scanLock) {
+            if (scanCompletedOnce && lastFilterFingerprint == filterFingerprint) {
+                val cached = getAllCachedSongs()
+                if (cached.isNotEmpty()) {
+                    return@synchronized mergeWithCached(
+                        mediaStoreSongs = mediaStoreSongs,
+                        cached = cached,
+                        whitelistEnabled = whitelistEnabled,
+                        whitelistedPaths = whitelistedPaths,
+                        blacklistEnabled = blacklistEnabled,
+                        blacklistedPaths = blacklistedPaths,
+                        minimumDurationSec = minimumDurationSec
+                    )
+                } else {
+                    scanCompletedOnce = false
+                    lastFilterFingerprint = null
                 }
             }
 
-            if (minDurationMs > 0L && meta.durationMs in 1L until minDurationMs) {
-                continue
+            if (!hasStorageReadPermission(context)) {
+                return@synchronized mediaStoreSongs
             }
 
-            val id = computeSyntheticId(canonicalPath, usedIds)
-            usedIds.add(id)
-            val albumId = id // Unique per-track ID so albumart lookups never collide across tracks.
-            val artistId = id
-            val dateModifiedSec = (lastModifiedMs / 1000L).coerceAtLeast(0L)
+            val existingPaths = HashSet<String>(mediaStoreSongs.size * 2)
+            for (song in mediaStoreSongs) {
+                if (song.data.isNotEmpty()) {
+                    existingPaths.add(File(song.data).getCanonicalPathSafe().ifEmpty { song.data })
+                }
+            }
 
-            val song = Song(
-                id = id,
-                data = canonicalPath,
-                title = meta.title,
-                trackNumber = meta.trackNumber,
-                year = meta.year,
-                size = size,
-                duration = meta.durationMs,
-                dateAdded = dateModifiedSec,
-                rawDateModified = dateModifiedSec,
-                albumId = albumId,
-                albumName = meta.album,
-                artistId = artistId,
-                artistName = meta.artist,
-                albumArtistName = meta.albumArtist,
-                genreName = meta.genre,
-                volumeName = null,
-                resolvedFromFile = false
+            val discoveredFiles = LinkedHashMap<String, File>()
+            var hadError = false
+            var readableRootCount = 0
+
+            try {
+                collectFromMediaStoreFiles(context, existingPaths, discoveredFiles)
+
+                val scanRoots = LinkedHashMap<String, Int>()
+                for (song in mediaStoreSongs) {
+                    val parent = File(song.data).parentFile ?: continue
+                    val key = parent.getCanonicalPathSafe()
+                    val prev = scanRoots[key] ?: 0
+                    if (MAX_SCAN_DEPTH_MEDIA_PARENT > prev) {
+                        scanRoots[key] = MAX_SCAN_DEPTH_MEDIA_PARENT
+                    }
+                }
+                if (whitelistEnabled) {
+                    for (path in whitelistedPaths) {
+                        val dir = File(path)
+                        if (dir.isDirectory) {
+                            val key = dir.getCanonicalPathSafe()
+                            scanRoots[key] = maxOf(scanRoots[key] ?: 0, MAX_SCAN_DEPTH_WHITELIST)
+                        }
+                    }
+                }
+                for (volume in StorageUtil.storageVolumes) {
+                    val volRoot = File(volume.filePath)
+                    if (!volRoot.isDirectory) continue
+                    for (sub in STANDARD_MUSIC_SUBDIRS) {
+                        val dir = File(volRoot, sub)
+                        if (dir.isDirectory) {
+                            val key = dir.getCanonicalPathSafe()
+                            scanRoots[key] = maxOf(scanRoots[key] ?: 0, MAX_SCAN_DEPTH_VOLUME_ROOT)
+                        }
+                    }
+                }
+
+                val visitedDirs = HashSet<String>()
+                for ((rootPath, maxDepth) in scanRoots) {
+                    if (discoveredFiles.size >= MAX_FILES_PER_SCAN) break
+                    val rootDir = File(rootPath)
+                    if (!rootDir.isDirectory || isExcludedDirectory(rootDir)) continue
+                    val entries = runCatching { rootDir.listFiles() }.getOrNull()
+                    if (entries != null) {
+                        readableRootCount++
+                        walkDir(rootDir, 0, maxDepth, visitedDirs, existingPaths, discoveredFiles)
+                    }
+                }
+            } catch (t: Throwable) {
+                hadError = true
+                Log.w(TAG, "Opus fallback scan failed: ${t.message}")
+            }
+
+            if (discoveredFiles.isEmpty()) {
+                Log.i(
+                    TAG,
+                    "Opus scan complete: readableRootCount=$readableRootCount discovered=0 fallback=0 hadError=$hadError"
+                )
+                return@synchronized mediaStoreSongs
+            }
+
+            val minDurationMs = minimumDurationSec.coerceAtLeast(0) * 1000L
+            val usedIds = HashSet<Long>()
+            val fallbackSongs = ArrayList<Song>(discoveredFiles.size)
+            val freshById = HashMap<Long, Song>(discoveredFiles.size)
+            val freshByPath = HashMap<String, Song>(discoveredFiles.size)
+            var cacheDirty = false
+
+            for ((canonicalPath, file) in discoveredFiles) {
+                if (!isAllowedByFilters(canonicalPath, whitelistEnabled, whitelistedPaths, blacklistEnabled, blacklistedPaths)) {
+                    continue
+                }
+                val size = file.length()
+                val lastModifiedMs = file.lastModified()
+                if (size <= 0L) continue
+
+                val cached = metadataCache[canonicalPath]
+                val meta = if (cached != null && cached.fileSize == size && cached.lastModifiedMs == lastModifiedMs) {
+                    cached
+                } else {
+                    parseOpusMetadata(file, canonicalPath, size, lastModifiedMs).also {
+                        metadataCache[canonicalPath] = it
+                        cacheDirty = true
+                    }
+                }
+
+                if (minDurationMs > 0L && meta.durationMs in 1L until minDurationMs) {
+                    continue
+                }
+
+                val id = computeSyntheticId(canonicalPath, usedIds)
+                usedIds.add(id)
+                val albumId = id
+                val artistId = id
+                val dateModifiedSec = (lastModifiedMs / 1000L).coerceAtLeast(0L)
+
+                val song = Song(
+                    id = id,
+                    data = canonicalPath,
+                    title = meta.title,
+                    trackNumber = meta.trackNumber,
+                    year = meta.year,
+                    size = size,
+                    duration = meta.durationMs,
+                    dateAdded = dateModifiedSec,
+                    rawDateModified = dateModifiedSec,
+                    albumId = albumId,
+                    albumName = meta.album,
+                    artistId = artistId,
+                    artistName = meta.artist,
+                    albumArtistName = meta.albumArtist,
+                    genreName = meta.genre,
+                    volumeName = null,
+                    resolvedFromFile = false
+                )
+                fallbackSongs.add(song)
+                freshById[id] = song
+                freshByPath[canonicalPath] = song
+            }
+
+            if (cacheDirty) {
+                saveCacheSafe(context)
+            }
+
+            Log.i(
+                TAG,
+                "Opus scan complete: readableRootCount=$readableRootCount discovered=${discoveredFiles.size} fallback=${fallbackSongs.size} hadError=$hadError"
             )
-            fallbackSongs.add(song)
-            syntheticById[id] = song
-            syntheticByCanonicalPath[canonicalPath] = song
-        }
 
-        if (cacheDirty) {
-            saveCacheSafe(context)
-        }
-
-        if (fallbackSongs.isEmpty()) {
-            return mediaStoreSongs
-        }
-
-        // Strict final canonical-path deduplication.
-        val merged = ArrayList<Song>(mediaStoreSongs.size + fallbackSongs.size)
-        merged.addAll(mediaStoreSongs)
-        for (song in fallbackSongs) {
-            if (existingPaths.add(song.data)) {
-                merged.add(song)
+            if (fallbackSongs.isEmpty()) {
+                return@synchronized mediaStoreSongs
             }
+
+            syntheticById.clear()
+            syntheticById.putAll(freshById)
+            syntheticByCanonicalPath.clear()
+            syntheticByCanonicalPath.putAll(freshByPath)
+
+            val merged = ArrayList<Song>(mediaStoreSongs.size + fallbackSongs.size)
+            merged.addAll(mediaStoreSongs)
+            for (song in fallbackSongs) {
+                val key = File(song.data).getCanonicalPathSafe().ifEmpty { song.data }
+                if (existingPaths.add(key)) {
+                    merged.add(song)
+                }
+            }
+            if (!hadError && readableRootCount > 0 && fallbackSongs.isNotEmpty()) {
+                lastFilterFingerprint = filterFingerprint
+                scanCompletedOnce = true
+            }
+            merged
         }
-        return merged
     }
 
     private fun collectFromMediaStoreFiles(
@@ -475,27 +669,29 @@ object OpusFallbackScanner {
         if (cacheLoaded) return
         synchronized(this) {
             if (cacheLoaded) return
-            runCatching {
+            try {
                 val file = File(context.applicationContext.filesDir, CACHE_FILE_NAME)
-                if (!file.isFile) return@runCatching
-                val array = JSONArray(file.readText(Charsets.UTF_8))
-                for (i in 0 until array.length()) {
-                    val obj = array.optJSONObject(i) ?: continue
-                    val path = obj.optString("path").takeIf { it.isNotEmpty() } ?: continue
-                    metadataCache[path] = CachedOpusMeta(
-                        canonicalPath = path,
-                        fileSize = obj.optLong("size", 0L),
-                        lastModifiedMs = obj.optLong("mtime", 0L),
-                        title = obj.optString("title", File(path).nameWithoutExtension),
-                        artist = obj.optString("artist", ""),
-                        album = obj.optString("album", Album.UNKNOWN_ALBUM_DISPLAY_NAME),
-                        albumArtist = obj.optString("albumArtist").takeIf { it.isNotEmpty() },
-                        genre = obj.optString("genre").takeIf { it.isNotEmpty() },
-                        trackNumber = obj.optInt("track", 0),
-                        year = obj.optInt("year", 0),
-                        durationMs = obj.optLong("duration", 0L)
-                    )
+                if (file.isFile) {
+                    val array = JSONArray(file.readText(Charsets.UTF_8))
+                    for (i in 0 until array.length()) {
+                        val obj = array.optJSONObject(i) ?: continue
+                        val path = obj.optString("path").takeIf { it.isNotEmpty() } ?: continue
+                        metadataCache[path] = CachedOpusMeta(
+                            canonicalPath = path,
+                            fileSize = obj.optLong("size", 0L),
+                            lastModifiedMs = obj.optLong("mtime", 0L),
+                            title = obj.optString("title", File(path).nameWithoutExtension),
+                            artist = obj.optString("artist", ""),
+                            album = obj.optString("album", Album.UNKNOWN_ALBUM_DISPLAY_NAME),
+                            albumArtist = obj.optString("albumArtist").takeIf { it.isNotEmpty() },
+                            genre = obj.optString("genre").takeIf { it.isNotEmpty() },
+                            trackNumber = obj.optInt("track", 0),
+                            year = obj.optInt("year", 0),
+                            durationMs = obj.optLong("duration", 0L)
+                        )
+                    }
                 }
+            } catch (_: Throwable) {
             }
             cacheLoaded = true
         }
@@ -503,7 +699,7 @@ object OpusFallbackScanner {
 
     private fun saveCacheSafe(context: Context) {
         synchronized(this) {
-            runCatching {
+            try {
                 val array = JSONArray()
                 for (meta in metadataCache.values) {
                     array.put(
@@ -530,6 +726,7 @@ object OpusFallbackScanner {
                     target.writeText(array.toString(), Charsets.UTF_8)
                     tmp.delete()
                 }
+            } catch (_: Throwable) {
             }
         }
     }

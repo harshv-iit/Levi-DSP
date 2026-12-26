@@ -96,6 +96,7 @@ class DefaultPlayerFragment : AbsPlayerFragment(R.layout.fragment_default_player
     private var currentSurfaceColor: Int = 0
     private var isDraggingVolume: Boolean = false
     private var lastNonZeroVolumePos: Float = 1.0f
+    private var lastScrimKey: String? = null
 
     private val blurLayoutChangeListener =
         View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
@@ -245,6 +246,12 @@ class DefaultPlayerFragment : AbsPlayerFragment(R.layout.fragment_default_player
         val opacity = Preferences.playerBlurScrimOpacity.coerceIn(0, 100) / 100f
         val mode = Preferences.playerBlurBlendMode
         val scrimAlpha = (opacity * 255f).roundToInt().coerceIn(0, 255)
+        val surfaceKey = if (mode == BLEND_SOFT_MULTIPLY) currentSurfaceColor else 0
+        val wKey = if (mode == BLEND_RADIAL) blur.width else 0
+        val hKey = if (mode == BLEND_RADIAL) blur.height else 0
+        val nextKey = "$mode|$scrimAlpha|$surfaceKey|$wKey|$hKey"
+        if (nextKey == lastScrimKey) return
+        lastScrimKey = nextKey
 
         if (mode == BLEND_OFF || scrimAlpha == 0) {
             blur.clearColorFilter()
@@ -376,6 +383,7 @@ class DefaultPlayerFragment : AbsPlayerFragment(R.layout.fragment_default_player
     override fun onDestroyView() {
         uiHandler.removeCallbacks(hideVolumeHintRunnable)
         _binding?.blur?.removeOnLayoutChangeListener(blurLayoutChangeListener)
+        lastScrimKey = null
         Preferences.unregisterOnSharedPreferenceChangeListener(this)
         super.onDestroyView()
         _binding = null

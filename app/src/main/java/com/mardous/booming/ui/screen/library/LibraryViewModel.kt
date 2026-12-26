@@ -34,10 +34,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.liveData
 import androidx.lifecycle.viewModelScope
 import com.mardous.booming.coil.CustomPlaylistImageManager
+import com.mardous.booming.coil.util.FolderCoverResolver
 import com.mardous.booming.core.model.LibraryMargin
 import com.mardous.booming.core.model.filesystem.FileSystemItem
 import com.mardous.booming.core.model.filesystem.FileSystemQuery
 import com.mardous.booming.data.SongProvider
+import com.mardous.booming.data.local.OpusFallbackScanner
 import com.mardous.booming.data.local.room.InclExclDao
 import com.mardous.booming.data.local.room.InclExclEntity
 import com.mardous.booming.data.local.room.PlaylistEntity
@@ -224,7 +226,14 @@ class LibraryViewModel(
         }
     }
 
+    fun invalidateFolderCache() {
+        repository.invalidateFolderCache()
+    }
+
     fun scanPaths(context: Context, paths: Array<String>): LiveData<Int> = liveData(IO) {
+        OpusFallbackScanner.invalidate()
+        FolderCoverResolver.invalidate()
+        repository.invalidateFolderCache()
         val scanResult = runCatching {
             suspendCancellableCoroutine { continuation ->
                 var progress = 0
@@ -233,6 +242,7 @@ class LibraryViewModel(
                 MediaScannerConnection.scanFile(context, paths, null) { _, _ ->
                     progress++
                     if (progress == total && continuation.isActive) {
+                        repository.invalidateFolderCache()
                         continuation.resume(total)
                     }
                 }
@@ -256,6 +266,7 @@ class LibraryViewModel(
 
     fun blacklistPath(file: File) = viewModelScope.launch(IO) {
         inclExclDao.insertPath(InclExclEntity(file.getCanonicalPathSafe(), InclExclDao.BLACKLIST))
+        repository.invalidateFolderCache()
         forceReload(ReloadType.Folders)
     }
 

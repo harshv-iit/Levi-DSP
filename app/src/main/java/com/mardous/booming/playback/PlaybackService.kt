@@ -60,6 +60,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.mardous.booming.MainActivity
+import com.mardous.booming.BuildConfig
 import com.mardous.booming.R
 import com.mardous.booming.coil.CoilBitmapLoader
 import com.mardous.booming.core.appwidgets.WidgetData
@@ -872,6 +873,7 @@ class PlaybackService :
     }
 
     override fun onPlayerError(error: PlaybackException) {
+        Log.e("BoomingDSP", "Playback error: ${error.errorCodeName} (${error.errorCode})", error)
         val nextMediaIndex = player.nextMediaItemIndex
         if (nextMediaIndex != C.INDEX_UNSET &&
             errorRecoveryRetryCount < MAX_RETRY_COUNT_AFTER_ERROR) {
@@ -1275,7 +1277,9 @@ class PlaybackService :
     }
     private val bluetoothReceiver: BroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
-            Log.d("PlaybackService", "received bluetooth action: intent=$intent")
+            if (BuildConfig.DEBUG) {
+                Log.d("PlaybackService", "received bluetooth action: intent=$intent")
+            }
             when (intent?.action) {
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
                     val state = intent.getIntExtra(BluetoothA2dp.EXTRA_STATE, -1)

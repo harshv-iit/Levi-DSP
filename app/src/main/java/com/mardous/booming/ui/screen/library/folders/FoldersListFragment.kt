@@ -27,11 +27,13 @@ import androidx.core.content.edit
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.GridLayoutManager
 import com.mardous.booming.R
+import com.mardous.booming.coil.util.FolderCoverResolver
 import com.mardous.booming.core.model.GridViewType
 import com.mardous.booming.core.model.action.isPresent
 import com.mardous.booming.core.model.filesystem.FileSystemItem
 import com.mardous.booming.core.model.filesystem.FileSystemQuery
 import com.mardous.booming.core.sort.FileSortMode
+import com.mardous.booming.data.local.OpusFallbackScanner
 import com.mardous.booming.data.model.Folder
 import com.mardous.booming.data.model.Song
 import com.mardous.booming.extensions.files.getCanonicalPathSafe
@@ -70,6 +72,9 @@ class FoldersListFragment : AbsRecyclerViewCustomGridSizeFragment<FileAdapter, G
     private val isFlatView: Boolean
         get() = fileSystem?.isFlatView == true
 
+    private var lastHasStoragePermission: Boolean = false
+    private var lastOpusCachedCount: Int = 0
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         libraryViewModel.getFileSystem().observe(viewLifecycleOwner) { fileSystem ->
@@ -89,7 +94,20 @@ class FoldersListFragment : AbsRecyclerViewCustomGridSizeFragment<FileAdapter, G
 
     override fun onResume() {
         super.onResume()
-        libraryViewModel.forceReload(ReloadType.Folders)
+        val hasPerm = OpusFallbackScanner.hasStorageReadPermission(requireContext())
+        val opusCount = OpusFallbackScanner.cachedCount
+        val permissionJustGranted = hasPerm && !lastHasStoragePermission
+        val opusPopulated = opusCount > 0 && opusCount != lastOpusCachedCount
+        lastHasStoragePermission = hasPerm
+        // Only reload on initial load, newly granted storage permission, or when fallback .opus
+        // scan transitioned to populated (never hammers rescans on normal tab switches).
+        if (fileSystem == null || permissionJustGranted || opusPopulated) {
+            if (permissionJustGranted || opusPopulated) {
+                libraryViewModel.invalidateFolderCache()
+            }
+            lastOpusCachedCount = opusCount
+            libraryViewModel.forceReload(ReloadType.Folders)
+        }
     }
 
     override fun createLayoutManager(): GridLayoutManager {
@@ -124,11 +142,21 @@ class FoldersListFragment : AbsRecyclerViewCustomGridSizeFragment<FileAdapter, G
                 }
             }
 
-            else -> {
-                if (Preferences.hierarchyFolderView) {
-                    libraryViewModel.navigateToPath(file.filePath)
-                } else if (file is Folder) {
+            is FileSystemQuery.GoUpFileSystemItem -> {
+                libraryViewModel.navigateToPath(file.filePath, hierarchyView = true)
+            }
+
+            is Folder -> {
+                if (Preferences.hierarchyFolderView || !isFlatView) {
+                    libraryViewModel.navigateToPath(file.filePath, hierarchyView = true)
+                } else {
                     findNavController().navigate(R.id.nav_folder_detail, folderDetailArgs(file))
+                }
+            }
+
+            else -> {
+                if (file.filePath.isNotEmpty()) {
+                    libraryViewModel.navigateToPath(file.filePath, hierarchyView = true)
                 }
             }
         }
@@ -264,10 +292,14 @@ class FoldersListFragment : AbsRecyclerViewCustomGridSizeFragment<FileAdapter, G
 
     override fun onMediaContentChanged() {
         super.onMediaContentChanged()
+        OpusFallbackScanner.invalidate()
+        FolderCoverResolver.invalidate()
+        libraryViewModel.invalidateFolderCache()
         libraryViewModel.forceReload(ReloadType.Folders)
     }
 
     private fun showFolders(fileSystem: FileSystemQuery) {
+        lastOpusCachedCount = OpusFallbackScanner.cachedCount
         toolbar.menu.let {
             it.findItem(R.id.action_set_as_start_directory)?.isVisible =
                 !fileSystem.isFlatView && !fileSystem.isStorageRoot

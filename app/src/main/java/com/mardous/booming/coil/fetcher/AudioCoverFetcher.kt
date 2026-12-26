@@ -15,10 +15,12 @@ import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
 import coil3.fetch.SourceFetchResult
 import coil3.request.Options
+import coil3.request.bitmapConfig
 import coil3.size.Dimension
 import com.kyant.taglib.TagLib
 import com.mardous.booming.coil.model.AudioCover
 import com.mardous.booming.coil.util.AudioCoverUtils
+import com.mardous.booming.coil.util.CoverThumbCache
 import com.mardous.booming.core.storage.StorageAccessManager
 import com.mardous.booming.data.model.network.NetworkFeature
 import com.mardous.booming.data.repository.Repository
@@ -28,13 +30,13 @@ import com.mardous.booming.util.ImageSize
 import com.mardous.booming.util.PREFERRED_IMAGE_SIZE
 import com.mardous.booming.util.Preferences.requireString
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withPermit
 import okio.IOException
 import okio.buffer
 import okio.source
 import org.jaudiotagger.audio.AudioFileIO
 import java.io.File
 import kotlin.coroutines.coroutineContext
-import kotlin.math.max
 
 class AudioCoverFetcher(
     private val loader: ImageLoader,
@@ -77,23 +79,58 @@ class AudioCoverFetcher(
             }
         }
 
-        // 1. Track's own embedded artwork (downsampled to request bounds for API 27 / 4 GB RAM).
-        val embeddedBytes = try {
-            readEmbeddedArtworkBytes()
-        } catch (t: Throwable) {
-            Log.e(TAG, "Unable to read embedded artwork for ${cover.path}", t)
-            null
-        }
-        coroutineContext.ensureActive()
-        if (embeddedBytes != null && embeddedBytes.isNotEmpty()) {
-            val (bitmap, isSampled) = decodeSampledBitmap(embeddedBytes)
-            if (bitmap != null) {
+        // 1. Track's own embedded artwork with persistent size-bucketed disk cache (256/512/1024px)
+        //    and bounded decode concurrency (max 2 parallel native tag reads on API 27).
+        val reqWidth = (options.size.width as? Dimension.Pixels)?.px
+        val reqHeight = (options.size.height as? Dimension.Pixels)?.px
+        val sizeBucket = CoverThumbCache.resolveSizeBucket(reqWidth, reqHeight)
+        val thumbCacheKey = if (cover.path.isNotEmpty()) {
+            val canonical = runCatching { File(cover.path).canonicalPath }.getOrDefault(cover.path)
+            CoverThumbCache.computeCacheKey(
+                canonicalPath = canonical,
+                fileSize = cover.fileSize,
+                lastModified = cover.lastModified,
+                sizeBucket = sizeBucket
+            )
+        } else null
+
+        val allowHardware = options.bitmapConfig == Bitmap.Config.HARDWARE
+        if (thumbCacheKey != null) {
+            CoverThumbCache.readBitmap(options.context, thumbCacheKey, allowHardware = allowHardware)?.let { cached ->
                 return ImageFetchResult(
-                    image = bitmap.asImage(),
-                    isSampled = isSampled,
+                    image = cached.asImage(),
+                    isSampled = true,
                     dataSource = DataSource.DISK
                 )
             }
+        }
+
+        coroutineContext.ensureActive()
+        val decoded = CoverThumbCache.decodeSemaphore.withPermit {
+            coroutineContext.ensureActive()
+            val embeddedBytes = try {
+                readEmbeddedArtworkBytes()
+            } catch (t: Throwable) {
+                Log.e(TAG, "Unable to read embedded artwork for ${cover.path}", t)
+                null
+            }
+            coroutineContext.ensureActive()
+            if (embeddedBytes != null && embeddedBytes.isNotEmpty()) {
+                CoverThumbCache.decodeSampledBytes(embeddedBytes, sizeBucket)
+            } else {
+                null to false
+            }
+        }
+        val bitmap = decoded.first
+        if (bitmap != null) {
+            if (thumbCacheKey != null && !bitmap.isRecycled && bitmap.config != Bitmap.Config.HARDWARE) {
+                CoverThumbCache.writeBitmap(options.context, thumbCacheKey, bitmap)
+            }
+            return ImageFetchResult(
+                image = bitmap.asImage(),
+                isSampled = decoded.second,
+                dataSource = DataSource.DISK
+            )
         }
 
         // 2. Folder cover file (cover.jpg / folder.jpg / album.jpg) if enabled.
@@ -207,39 +244,6 @@ class AudioCoverFetcher(
         }.getOrNull()
     }
 
-    private fun decodeSampledBitmap(bytes: ByteArray): Pair<Bitmap?, Boolean> {
-        val boundsOpts = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
-        val outWidth = boundsOpts.outWidth
-        val outHeight = boundsOpts.outHeight
-        if (outWidth <= 0 || outHeight <= 0) {
-            return null to false
-        }
-
-        val reqWidth = (options.size.width as? Dimension.Pixels)?.px?.coerceIn(1, MAX_COVER_DIMENSION)
-            ?: MAX_COVER_DIMENSION
-        val reqHeight = (options.size.height as? Dimension.Pixels)?.px?.coerceIn(1, MAX_COVER_DIMENSION)
-            ?: MAX_COVER_DIMENSION
-
-        val sampleSize = calculateInSampleSize(outWidth, outHeight, reqWidth, reqHeight)
-        val decodeOpts = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val bitmap = try {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-        } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "OOM decoding embedded cover for ${cover.path}, retrying with 2x sampleSize", oom)
-            decodeOpts.inSampleSize = sampleSize * 2
-            runCatching {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-            }.getOrNull()
-        }
-        return bitmap to (sampleSize > 1)
-    }
-
     class Factory(
         private val preferences: SharedPreferences,
         private val repository: Repository,
@@ -263,23 +267,12 @@ class AudioCoverFetcher(
 
     companion object {
         private const val TAG = "AudioCoverFetcher"
-        private const val MAX_COVER_DIMENSION = 1024
 
         internal fun calculateInSampleSize(
             srcWidth: Int,
             srcHeight: Int,
             reqWidth: Int,
             reqHeight: Int
-        ): Int {
-            var inSampleSize = 1
-            if (srcHeight > reqHeight || srcWidth > reqWidth) {
-                val halfHeight = max(1, srcHeight / 2)
-                val halfWidth = max(1, srcWidth / 2)
-                while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
-                    inSampleSize *= 2
-                }
-            }
-            return inSampleSize
-        }
+        ): Int = CoverThumbCache.calculateInSampleSize(srcWidth, srcHeight, reqWidth, reqHeight)
     }
 }

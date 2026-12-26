@@ -31,8 +31,11 @@ import androidx.core.view.isVisible
 import androidx.fragment.app.FragmentActivity
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import coil3.request.allowHardware
+import coil3.request.crossfade
 import com.mardous.booming.R
 import com.mardous.booming.coil.DEFAULT_SONG_IMAGE
+import com.mardous.booming.coil.util.CoverThumbCache
 import com.mardous.booming.core.model.action.SongClickBehavior
 import com.mardous.booming.core.model.sort.SortKey
 import com.mardous.booming.core.sort.SongSortMode
@@ -104,12 +107,17 @@ open class SongAdapter(
         AudioFormatBadgeResolver.bind(holder.formatBadge, song, compact = isCompactGrid())
         // Check if imageContainer exists, so we can have a smooth transition without
         // CardView clipping, if it doesn't exist in current layout set transition name to image instead.
-        if (holder.imageContainer != null) {
-            holder.imageContainer.transitionName = song.id.toString()
-        } else {
-            holder.image?.transitionName = song.id.toString()
+        val idStr = song.id.toString()
+        val transitionTarget = holder.imageContainer ?: holder.image
+        if (transitionTarget != null && transitionTarget.transitionName != idStr) {
+            transitionTarget.transitionName = idStr
         }
-        holder.loadPaletteImage(song, DEFAULT_SONG_IMAGE)
+        val needsPalette = holder.paletteColorContainer != null
+        holder.loadPaletteImage(song, DEFAULT_SONG_IMAGE) {
+            size(CoverThumbCache.BUCKET_LIST)
+            crossfade(false)
+            allowHardware(!needsPalette)
+        }
     }
 
     private fun isCompactGrid(): Boolean {
@@ -123,10 +131,7 @@ open class SongAdapter(
     }
 
     private fun getSongTitle(song: Song): String {
-        return when (sortMode?.selectedKey) {
-            SortKey.FileName -> song.fileName
-            else -> song.title
-        }
+        return song.title.ifBlank { song.fileName }
     }
 
     protected open fun getSongText(song: Song): String? {

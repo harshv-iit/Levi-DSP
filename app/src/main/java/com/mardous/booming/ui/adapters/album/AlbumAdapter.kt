@@ -24,8 +24,11 @@ import android.view.ViewGroup
 import androidx.annotation.LayoutRes
 import androidx.core.view.isGone
 import androidx.fragment.app.FragmentActivity
+import coil3.request.allowHardware
+import coil3.request.crossfade
 import com.mardous.booming.R
 import com.mardous.booming.coil.DEFAULT_ALBUM_IMAGE
+import com.mardous.booming.coil.util.CoverThumbCache
 import com.mardous.booming.core.model.sort.SortKey
 import com.mardous.booming.core.sort.AlbumSortMode
 import com.mardous.booming.core.sort.SongSortMode
@@ -79,12 +82,17 @@ open class AlbumAdapter(
         holder.text?.text = getAlbumText(holder, album)
         // Check if imageContainer exists, so we can have a smooth transition without
         // CardView clipping, if it doesn't exist in current layout set transition name to image instead.
-        if (holder.imageContainer != null) {
-            holder.imageContainer.transitionName = album.id.toString()
-        } else {
-            holder.image?.transitionName = album.id.toString()
+        val idStr = album.id.toString()
+        val transitionTarget = holder.imageContainer ?: holder.image
+        if (transitionTarget != null && transitionTarget.transitionName != idStr) {
+            transitionTarget.transitionName = idStr
         }
-        holder.loadPaletteImage(album, DEFAULT_ALBUM_IMAGE)
+        val needsPalette = holder.paletteColorContainer != null
+        holder.loadPaletteImage(album, DEFAULT_ALBUM_IMAGE) {
+            size(CoverThumbCache.BUCKET_LIST)
+            crossfade(false)
+            allowHardware(!needsPalette)
+        }
     }
 
     private fun getAlbumTitle(album: Album): String {

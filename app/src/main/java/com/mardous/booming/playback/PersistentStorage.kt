@@ -43,9 +43,14 @@ class PersistentStorage(
     // Synchronization lock for listener sets
     private val lock = Any()
 
+    private val appContext = context.applicationContext
     private val queueDao: QueueDao by inject()
     private val repository: Repository by inject()
-    private val preferences = context.getSharedPreferences(PREFERENCE_NAME, Context.MODE_PRIVATE)
+    // Lazily opened off the main thread (all callers run on Dispatchers.IO) to prevent
+    // StrictModeDiskReadViolation (~132 ms getDataDir + ensurePrivateDirExists on API 27).
+    private val preferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PREFERENCE_NAME, Context.MODE_PRIVATE)
+    }
 
     // Tracks the latest save operation to prevent overlapping writes
     private var saveJob: Job? = null

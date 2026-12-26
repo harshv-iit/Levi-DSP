@@ -146,10 +146,20 @@ class PlaybackTransitionController(
                 // Reset per-track crossfade tracking whenever playback advances normally.
                 clearPreloadState()
                 crossfadedFromKey = null
+                // Never leave a track stranded muted (e.g. openQueue() sets playWhenReady=true
+                // directly without going through onPlay() after a fade-out pause).
+                if (primaryExo.playWhenReady && rampJob?.isActive != true && !isPausingWithFade && currentRampLevel < 0.99f) {
+                    currentRampLevel = 1f
+                    applyPrimaryVolume()
+                }
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && !isCrossfadeActive && !isPausingWithFade && rampJob?.isActive != true && currentRampLevel < 0.99f) {
+                currentRampLevel = 1f
+                applyPrimaryVolume()
+            }
             refreshAutoCrossfadeMonitor()
         }
 
@@ -288,7 +298,9 @@ class PlaybackTransitionController(
         if (!settings.masterTransitionsEnabled || !settings.seekFadeEnabled ||
             !primaryExo.isPlaying || (settings.seekFadeOutMs <= 0 && settings.seekFadeInMs <= 0)
         ) {
-            if (isCrossfadeActive) cancelRampAndCrossfade(restoreLevel = true)
+            if (isCrossfadeActive || (rampJob?.isActive != true && !isPausingWithFade && currentRampLevel < 0.99f)) {
+                cancelRampAndCrossfade(restoreLevel = true)
+            }
             if (shouldFlush) primaryNativeProcessor.requestReverbFlush()
             primaryExo.seekTo(targetMs)
             return true

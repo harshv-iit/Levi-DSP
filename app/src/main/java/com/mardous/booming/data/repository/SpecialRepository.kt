@@ -27,9 +27,8 @@ import com.mardous.booming.data.local.OpusFallbackScanner
 import com.mardous.booming.data.model.Folder
 import com.mardous.booming.data.model.ReleaseYear
 import com.mardous.booming.data.model.Song
-import com.mardous.booming.extensions.files.getCanonicalPathSafe
 import com.mardous.booming.util.StorageUtil
-import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 interface SpecialRepository {
     suspend fun releaseYears(): List<ReleaseYear>
@@ -40,9 +39,20 @@ interface SpecialRepository {
     suspend fun songsByFolder(path: String, includeSubfolders: Boolean): List<Song>
     suspend fun songsByFolder(path: String, query: String): List<Song>
     suspend fun musicFilesInPath(path: String, recursiveSubfolders: Boolean = true): FileSystemQuery
+    fun invalidateFolderCache()
 }
 
 class RealSpecialRepository(private val songRepository: RealSongRepository) : SpecialRepository {
+
+    private val folderQueryCache = ConcurrentHashMap<String, FileSystemQuery>()
+
+    @Volatile
+    private var allSongsSnapshot: List<Song>? = null
+
+    override fun invalidateFolderCache() {
+        folderQueryCache.clear()
+        allSongsSnapshot = null
+    }
 
     override suspend fun releaseYears(): List<ReleaseYear> {
         val songs = songRepository.songs(
@@ -81,6 +91,7 @@ class RealSpecialRepository(private val songRepository: RealSongRepository) : Sp
 
     override suspend fun musicFolders(): FileSystemQuery {
         val allSongs = songRepository.songs()
+        allSongsSnapshot = allSongs
         val songsByFolder = allSongs.groupBy { song ->
             song.folderPath()
         }.filter {
@@ -99,33 +110,37 @@ class RealSpecialRepository(private val songRepository: RealSongRepository) : Sp
 
     override suspend fun songsByFolder(path: String, includeSubfolders: Boolean): List<Song> {
         val songs = if (includeSubfolders) {
-            val dirPath = path.takeIf { it.endsWith("/") } ?: "$path/"
+            val dirPath = path.trimEnd('/') + "/"
             val cursor = songRepository.makeSongCursor(
                 selection = "${AudioColumns.DATA} LIKE ?",
                 selectionValues = arrayOf("$dirPath%")
             )
             val msSongs = songRepository.songs(cursor)
+            songRepository.ensureOpusFallbackScanned()
             val opusExtras = OpusFallbackScanner.getAllCachedSongs().filter {
                 it.data.startsWith(dirPath, ignoreCase = true)
             }
             mergeDistinctByPath(msSongs, opusExtras)
         } else {
-            songRepository.songs().filter { song -> path == song.folderPath() }
+            val cleanPath = path.trimEnd('/')
+            songRepository.songs().filter { song -> cleanPath == song.folderPath() }
         }
         return with(SongSortMode.FolderSongs) { songs.sorted() }
     }
 
     override suspend fun songsByFolder(path: String, query: String): List<Song> {
+        val cleanPath = path.trimEnd('/')
         val pattern = RealSongRepository.generateSearchPattern(query)
         val cursor = songRepository.makeSongCursor(
             selection = pattern.first,
             selectionValues = pattern.second
         )
         val msSongs = songRepository.songs(cursor).filter { song ->
-            path == song.folderPath()
+            cleanPath == song.folderPath()
         }
+        songRepository.ensureOpusFallbackScanned()
         val opusExtras = OpusFallbackScanner.getAllCachedSongs().filter { song ->
-            path == song.folderPath() && (
+            cleanPath == song.folderPath() && (
                 song.title.contains(query, ignoreCase = true) ||
                     song.artistName.contains(query, ignoreCase = true) ||
                     song.albumName.contains(query, ignoreCase = true)
@@ -139,54 +154,122 @@ class RealSpecialRepository(private val songRepository: RealSongRepository) : Sp
         if (!FileSystemQuery.isNavigablePath(path)) {
             return FileSystemQuery(null, path, null, storageVolumes, isStorageRoot = true)
         }
+        val cleanPath = path.trimEnd('/')
+        val cacheKey = "$cleanPath|$recursiveSubfolders"
+        folderQueryCache[cacheKey]?.let { return it }
+
+        val dirPath = "$cleanPath/"
         val name = storageVolumes.firstNotNullOfOrNull {
             if (it.filePath == path) it.fileName else null
-        } ?: path.trimEnd('/').substringAfterLast("/")
-        val cursor = songRepository.makeSongCursor(
-            "lower(${AudioColumns.DATA}) LIKE ?",
-            arrayOf("${path.lowercase()}%")
-        )
-        val msSongs = songRepository.songs(cursor)
-        val opusExtras = OpusFallbackScanner.getAllCachedSongs().filter { song ->
-            song.data.startsWith(path, ignoreCase = true)
+        } ?: cleanPath.substringAfterLast("/")
+        val allSongs = findSongsFromCachedAncestor(cleanPath, dirPath) ?: run {
+            val cursor = songRepository.makeSongCursor(
+                "lower(${AudioColumns.DATA}) LIKE ?",
+                arrayOf("${dirPath.lowercase()}%")
+            )
+            val msSongs = songRepository.songs(cursor)
+            songRepository.ensureOpusFallbackScanned()
+            val opusExtras = OpusFallbackScanner.getAllCachedSongs().filter { song ->
+                song.data.startsWith(dirPath, ignoreCase = true)
+            }
+            mergeDistinctByPath(msSongs, opusExtras)
         }
-        val allSongs = mergeDistinctByPath(msSongs, opusExtras)
-        val parentPath = path.substringBeforeLast("/")
+        val parentPath = cleanPath.substringBeforeLast("/")
         if (allSongs.isEmpty()) {
-            return FileSystemQuery(name, path, parentPath, emptyList())
+            val emptyResult = FileSystemQuery(name, path, parentPath, emptyList())
+            folderQueryCache[cacheKey] = emptyResult
+            return emptyResult
         }
-        val subFoldersMap = allSongs
-            .mapNotNull { song ->
-                val folderPath = song.folderPath()
-                if (folderPath != path && folderPath.startsWith("$path/")) {
-                    val relative = folderPath.removePrefix("$path/")
+        val subFoldersMap = LinkedHashMap<String, String>()
+        val songsBySubFolder = HashMap<String, MutableList<Song>>()
+        val songsInThisFolder = ArrayList<Song>()
+
+        for (song in allSongs) {
+            val folderPath = song.folderPath()
+            when {
+                folderPath.equals(cleanPath, ignoreCase = true) -> {
+                    songsInThisFolder.add(song)
+                }
+
+                folderPath.startsWith(dirPath, ignoreCase = true) -> {
+                    val relative = folderPath.substring(dirPath.length)
                     val firstSegment = relative.substringBefore("/")
                     if (firstSegment.isNotEmpty()) {
-                        val normalized = "$path/${firstSegment.lowercase()}"
-                        normalized to "$path/$firstSegment"
-                    } else null
-                } else null
+                        val normalized = "$cleanPath/${firstSegment.lowercase()}"
+                        subFoldersMap.putIfAbsent(normalized, "$cleanPath/$firstSegment")
+                        if (recursiveSubfolders) {
+                            songsBySubFolder.getOrPut(normalized) { ArrayList() }.add(song)
+                        }
+                    }
+                }
             }
-            .toMap()
+        }
 
-        val subfolders = subFoldersMap.values.map { subPath ->
+        val itemOrder = compareBy<FileSystemItem> { it is Song }.thenBy(sortingCollator()) { it.fileName }
+        val subfolders = subFoldersMap.entries.map { (normalized, subPath) ->
             val innerMusicFiles = if (recursiveSubfolders) {
-                musicFilesInPath(subPath, recursiveSubfolders = false).children
-            } else emptyList()
+                val subCleanPath = subPath.trimEnd('/')
+                val subDirPath = "$subCleanPath/"
+                songsBySubFolder[normalized].orEmpty()
+                    .filter { song ->
+                        val songFolder = song.folderPath()
+                        songFolder.equals(subCleanPath, ignoreCase = true) ||
+                            songFolder.startsWith(subDirPath, ignoreCase = true)
+                    }
+                    .sortedWith(itemOrder)
+            } else {
+                emptyList()
+            }
 
             Folder(subPath, innerMusicFiles)
         }
 
-        val songsInThisFolder = allSongs.filter { it.folderPath().equals(path, ignoreCase = true) }
-
         val children = buildList {
             addAll(subfolders)
             addAll(songsInThisFolder)
-        }.sortedWith(
-            compareBy<FileSystemItem> { it is Song }.thenBy(sortingCollator()) { it.fileName }
-        )
+        }.sortedWith(itemOrder)
 
-        return FileSystemQuery(name, path, parentPath, children)
+        val result = FileSystemQuery(name, path, parentPath, children)
+        folderQueryCache[cacheKey] = result
+        return result
+    }
+
+    private fun findSongsFromCachedAncestor(cleanPath: String, dirPath: String): List<Song>? {
+        allSongsSnapshot?.let { snapshot ->
+            return snapshot.filter { song -> song.data.startsWith(dirPath, ignoreCase = true) }
+        }
+        var bestDepth = -1
+        var bestSongs: List<Song>? = null
+        for ((key, query) in folderQueryCache) {
+            if (!key.endsWith("|true")) continue
+            val cachedClean = key.substringBeforeLast("|")
+            if (cachedClean.length <= bestDepth) continue
+            val isExact = cleanPath.equals(cachedClean, ignoreCase = true)
+            val cachedDir = "$cachedClean/"
+            val isUnder = cleanPath.startsWith(cachedDir, ignoreCase = true)
+            if (!isExact && !isUnder) continue
+            val candidate = if (isExact) {
+                query.children.flatMap { item ->
+                    when (item) {
+                        is Song -> listOf(item)
+                        is Folder -> item.musicFiles.filterIsInstance<Song>()
+                        else -> emptyList()
+                    }
+                }
+            } else {
+                val relative = cleanPath.substring(cachedDir.length)
+                val firstSegment = relative.substringBefore("/")
+                val targetSubPath = "$cachedClean/$firstSegment"
+                val matchingFolder = query.children.firstOrNull { item ->
+                    item is Folder && item.filePath.equals(targetSubPath, ignoreCase = true)
+                } as? Folder
+                matchingFolder?.musicFiles?.filterIsInstance<Song>().orEmpty()
+                    .filter { song -> song.data.startsWith(dirPath, ignoreCase = true) }
+            }
+            bestDepth = cachedClean.length
+            bestSongs = candidate
+        }
+        return bestSongs
     }
 
     private fun Song.folderPath() = data.substringBeforeLast("/", missingDelimiterValue = "")
@@ -197,13 +280,13 @@ class RealSpecialRepository(private val songRepository: RealSongRepository) : Sp
         val out = ArrayList<Song>(primary.size + secondary.size)
         for (song in primary) {
             if (song.data.isNotEmpty()) {
-                seen.add(File(song.data).getCanonicalPathSafe())
+                seen.add(song.data.trimEnd('/').lowercase())
             }
             out.add(song)
         }
         for (song in secondary) {
             if (song.data.isEmpty()) continue
-            val key = File(song.data).getCanonicalPathSafe()
+            val key = song.data.trimEnd('/').lowercase()
             if (seen.add(key)) {
                 out.add(song)
             }

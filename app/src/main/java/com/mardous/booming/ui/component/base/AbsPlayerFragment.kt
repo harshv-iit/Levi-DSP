@@ -96,6 +96,7 @@ import com.mardous.booming.ui.screen.tageditor.SongTagEditorActivity
 import com.mardous.booming.util.NOW_PLAYING_EXTRA_INFO
 import com.mardous.booming.util.Preferences
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.filter
 import org.koin.android.ext.android.inject
 import org.koin.androidx.viewmodel.ext.android.activityViewModel
@@ -154,6 +155,9 @@ abstract class AbsPlayerFragment(@LayoutRes layoutRes: Int) : Fragment(layoutRes
                 playerViewModel.colorSchemeFlow
             ) { song, scheme -> Pair(song, scheme) }
                 .filter { (song, scheme) -> song.id != -1L && scheme != PlayerColorScheme.Unspecified }
+                .distinctUntilChangedBy { (song, scheme) ->
+                    Triple(song.id, scheme.blurToken.isBlur, scheme.blurToken.blurRadius)
+                }
                 .collect { (song, scheme) ->
                     applyBlur(song, scheme)
                 }

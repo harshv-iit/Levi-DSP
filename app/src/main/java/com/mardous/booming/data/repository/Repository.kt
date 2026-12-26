@@ -65,6 +65,7 @@ interface Repository {
     suspend fun allYears(): List<ReleaseYear>
     suspend fun allFolders(): FileSystemQuery
     suspend fun filesInPath(path: String): FileSystemQuery
+    fun invalidateFolderCache()
     suspend fun playlistSongs(playlistId: Long): List<SongEntity>
     suspend fun devicePlaylists(): List<Playlist>
     suspend fun devicePlaylistSongs(playlist: Playlist): List<Song>
@@ -181,6 +182,8 @@ class RealRepository(
     override suspend fun allFolders(): FileSystemQuery = specialRepository.musicFolders()
 
     override suspend fun filesInPath(path: String): FileSystemQuery = specialRepository.musicFilesInPath(path)
+
+    override fun invalidateFolderCache() = specialRepository.invalidateFolderCache()
 
     override suspend fun playlistSongs(playlistId: Long): List<SongEntity> =
         playlistRepository.playlistSongs(playlistId)

@@ -116,7 +116,30 @@ class RealSongRepository(
         return if (syntheticSongs.isEmpty()) mediaStoreSongs else mediaStoreSongs + syntheticSongs
     }
 
+    fun ensureOpusFallbackScanned() {
+        val whitelistEnabled = Preferences.whitelistEnabled
+        val whitelistedPaths = if (whitelistEnabled) {
+            inclExclDao.whitelistPaths().map { it.path }
+        } else emptyList()
+        val blacklistEnabled = Preferences.blacklistEnabled
+        val blacklistedPaths = if (blacklistEnabled) {
+            inclExclDao.blackListPaths().map { it.path }
+        } else emptyList()
+        OpusFallbackScanner.ensureScanned(
+            context = context,
+            mediaStoreSongsProvider = { songs(makeSongCursor(null, null)) },
+            whitelistEnabled = whitelistEnabled,
+            whitelistedPaths = whitelistedPaths,
+            blacklistEnabled = blacklistEnabled,
+            blacklistedPaths = blacklistedPaths,
+            minimumDurationSec = Preferences.minimumSongDuration
+        )
+    }
+
     override fun songs(query: String): List<Song> {
+        if (!OpusFallbackScanner.hasScanLatched()) {
+            ensureOpusFallbackScanned()
+        }
         val (selection, arguments) = generateSearchPattern(query)
         val mediaStoreSongs = songs(makeSongCursor(selection, arguments))
         val fallbackMatches = OpusFallbackScanner.getAllCachedSongs().filter { song ->
@@ -469,7 +492,10 @@ class RealSongRepository(
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to retrieve file metadata (uri: $uri)", e)
                 } finally {
-                    runCatching { retriever.release() }
+                    try {
+                        retriever.release()
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }

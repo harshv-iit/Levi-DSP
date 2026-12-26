@@ -8,6 +8,72 @@
 
 namespace booming {
 
+namespace {
+
+inline void runPostResampleStepsPlanar(
+    int channelCount,
+    float* left,
+    float* right,
+    int frames,
+    dsp::ParametricEQKernel& peq,
+    dsp::ISO226LoudnessKernel& iso226,
+    dsp::StereoWidthKernel& stereoWidth,
+    dsp::DattorroPlateReverbKernel& reverb,
+    dsp::StereoWidthDSPState& stereoWidthState,
+    const dsp::ReverbDSPState::Snapshot& revSnap,
+    float midGain,
+    float sideGain,
+    float masterVol,
+    float balance
+) noexcept {
+    if (channelCount == 2) {
+        float* chans[2] = {left, right};
+
+        // 3. M/S Parametric EQ + Bass/Treble tone shelves
+        peq.processStereoInPlace(left, right, frames);
+        // 4. ISO 226:2023 adaptive loudness
+        iso226.processStereoInPlace(left, right, frames);
+        // 5 & 6. Constant-power M/S Stereo Width + attenuation-only Balance
+        stereoWidth.applyWidthAndBalanceStereoInPlace(
+            left, right, frames, midGain, sideGain, balance
+        );
+        // 7. True-stereo Dattorro Plate Reverb + Wet HPF
+        reverb.processStereoInPlace(
+            left, right, frames,
+            revSnap.parameters, revSnap.enabled, revSnap.flushCounter
+        );
+        // 8. Read-only post-DSP telemetry
+        float corr = 0.0f, sideMidDB = 0.0f;
+        bool activeSig = false;
+        stereoWidth.accumulateTelemetry(chans, 2, 0, frames, corr, activeSig, sideMidDB);
+        // 9. Post-reverb fade envelope
+        stereoWidth.applyFadeEnvelopeInPlace(chans, 2, 0, frames);
+        // 10. Smoothed Float master volume
+        stereoWidth.applyMasterVolumeInPlace(chans, 2, 0, frames, masterVol);
+        // 11. 0 dBFS channel-linked safety limiter
+        const float minLimiterGain = stereoWidth.applyLinkedSafetyLimiterInPlace(chans, 2, 0, frames);
+        stereoWidthState.storeTelemetry(corr, activeSig, minLimiterGain, sideMidDB);
+    } else {
+        float* chans[1] = {left};
+
+        peq.processInPlace(chans, 1, 0, frames);
+        iso226.processInPlace(chans, 1, 0, frames);
+        reverb.processMonoInPlace(
+            left, frames,
+            revSnap.parameters, revSnap.enabled, revSnap.flushCounter
+        );
+        float corr = 0.0f, sideMidDB = 0.0f;
+        bool activeSig = false;
+        stereoWidth.accumulateTelemetry(chans, 1, 0, frames, corr, activeSig, sideMidDB);
+        stereoWidth.applyFadeEnvelopeInPlace(chans, 1, 0, frames);
+        stereoWidth.applyMasterVolumeInPlace(chans, 1, 0, frames, masterVol);
+        const float minLimiterGain = stereoWidth.applyLinkedSafetyLimiterInPlace(chans, 1, 0, frames);
+        stereoWidthState.storeTelemetry(corr, activeSig, minLimiterGain, sideMidDB);
+    }
+}
+
+} // namespace
+
 NativeAudioEngine::NativeAudioEngine() noexcept {
     // Phase 4b default: Concrete Lounge enabled.
     currentReverbParams_ = dsp::ReverbParameters::concreteLounge();
@@ -151,13 +217,75 @@ int NativeAudioEngine::process(
     int outCursor = 0;
     const bool bypassSoxr = (inputSampleRate_ == targetRate || soxr_ == nullptr);
 
+    // Fast path when libsoxr is bypassed (e.g. 48 kHz FLAC/Opus): single deinterleave ->
+    // Step 1 -> Steps 3-11 -> single interleave, eliminating the extra inScratch_/memcpy round-trip.
+    if (bypassSoxr) {
+        if (!dspOn) {
+            const int framesToCopy = std::min(inFrames, outCapFrames);
+            const std::size_t sampleCount = static_cast<std::size_t>(framesToCopy) *
+                                            static_cast<std::size_t>(channelCount_);
+            std::memcpy(outBuf, inBuf, sampleCount * sizeof(float));
+            totalInputFrames_ += static_cast<uint64_t>(framesToCopy);
+            totalOutputFrames_ += static_cast<uint64_t>(framesToCopy);
+            return framesToCopy;
+        }
+
+        // Wait-free snapshot syncs once per process() call (zero locks, zero allocs).
+        peq_.syncFromState(peqState_);
+        iso226_.syncFromState(iso226State_);
+        stereoWidth_.syncFadeCommand(stereoWidthState_);
+        const auto revSnap = reverbState_.loadTargets();
+
+        while (inCursor < inFrames && outCursor < outCapFrames) {
+            const int chunkIn = std::min(
+                std::min(inFrames - inCursor, maxScratchFrames),
+                outCapFrames - outCursor
+            );
+            const float* chunkSrc = inBuf + static_cast<std::size_t>(inCursor) *
+                                            static_cast<std::size_t>(channelCount_);
+            float* chunkDst = outBuf + static_cast<std::size_t>(outCursor) *
+                                       static_cast<std::size_t>(channelCount_);
+
+            if (channelCount_ == 2) {
+                for (int i = 0; i < chunkIn; ++i) {
+                    workL_[static_cast<std::size_t>(i)] = chunkSrc[i * 2];
+                    workR_[static_cast<std::size_t>(i)] = chunkSrc[i * 2 + 1];
+                }
+                float* chans[2] = {workL_.data(), workR_.data()};
+                stereoWidth_.applyPreampInPlace(chans, 2, 0, chunkIn, preamp);
+                runPostResampleStepsPlanar(
+                    2, workL_.data(), workR_.data(), chunkIn,
+                    peq_, iso226_, stereoWidth_, reverb_, stereoWidthState_, revSnap,
+                    mid, side, vol, bal
+                );
+                for (int i = 0; i < chunkIn; ++i) {
+                    chunkDst[i * 2] = workL_[static_cast<std::size_t>(i)];
+                    chunkDst[i * 2 + 1] = workR_[static_cast<std::size_t>(i)];
+                }
+            } else {
+                std::memcpy(workL_.data(), chunkSrc, static_cast<std::size_t>(chunkIn) * sizeof(float));
+                float* chans[1] = {workL_.data()};
+                stereoWidth_.applyPreampInPlace(chans, 1, 0, chunkIn, preamp);
+                runPostResampleStepsPlanar(
+                    1, workL_.data(), nullptr, chunkIn,
+                    peq_, iso226_, stereoWidth_, reverb_, stereoWidthState_, revSnap,
+                    mid, side, vol, bal
+                );
+                std::memcpy(chunkDst, workL_.data(), static_cast<std::size_t>(chunkIn) * sizeof(float));
+            }
+
+            inCursor += chunkIn;
+            outCursor += chunkIn;
+            totalInputFrames_ += static_cast<uint64_t>(chunkIn);
+            totalOutputFrames_ += static_cast<uint64_t>(chunkIn);
+        }
+        return outCursor;
+    }
+
     // Chunk arbitrarily large input buffers with zero truncation and zero audio-thread allocations.
     while (inCursor < inFrames && outCursor < outCapFrames) {
         const int outRemaining = outCapFrames - outCursor;
-        int chunkIn = std::min(inFrames - inCursor, maxChunkFrames);
-        if (bypassSoxr) {
-            chunkIn = std::min(chunkIn, outRemaining);
-        }
+        const int chunkIn = std::min(inFrames - inCursor, maxChunkFrames);
 
         const float* chunkSrc = inBuf + static_cast<std::size_t>(inCursor) * static_cast<std::size_t>(channelCount_);
         const float* resamplerInput = chunkSrc;
@@ -189,37 +317,27 @@ int NativeAudioEngine::process(
 
         float* chunkDst = outBuf + static_cast<std::size_t>(outCursor) * static_cast<std::size_t>(channelCount_);
 
-        // Step 2: libsoxr 48 kHz resampler (bypassed when inputSampleRate == targetRate).
-        if (bypassSoxr) {
-            const std::size_t sampleCount = static_cast<std::size_t>(chunkIn) *
-                                            static_cast<std::size_t>(channelCount_);
-            std::memcpy(chunkDst, resamplerInput, sampleCount * sizeof(float));
-            inCursor += chunkIn;
-            outCursor += chunkIn;
-            totalInputFrames_ += static_cast<uint64_t>(chunkIn);
-            totalOutputFrames_ += static_cast<uint64_t>(chunkIn);
-        } else {
-            size_t idone = 0;
-            size_t odone = 0;
-            soxr_error_t err = soxr_process(
-                soxr_,
-                resamplerInput,
-                static_cast<size_t>(chunkIn),
-                &idone,
-                chunkDst,
-                static_cast<size_t>(outRemaining),
-                &odone
-            );
-            if (err != nullptr) {
-                break;
-            }
-            inCursor += static_cast<int>(idone);
-            outCursor += static_cast<int>(odone);
-            totalInputFrames_ += static_cast<uint64_t>(idone);
-            totalOutputFrames_ += static_cast<uint64_t>(odone);
-            if (idone == 0 && odone == 0) {
-                break;
-            }
+        // Step 2: libsoxr 48 kHz resampler.
+        size_t idone = 0;
+        size_t odone = 0;
+        soxr_error_t err = soxr_process(
+            soxr_,
+            resamplerInput,
+            static_cast<size_t>(chunkIn),
+            &idone,
+            chunkDst,
+            static_cast<size_t>(outRemaining),
+            &odone
+        );
+        if (err != nullptr) {
+            break;
+        }
+        inCursor += static_cast<int>(idone);
+        outCursor += static_cast<int>(odone);
+        totalInputFrames_ += static_cast<uint64_t>(idone);
+        totalOutputFrames_ += static_cast<uint64_t>(odone);
+        if (idone == 0 && odone == 0) {
+            break;
         }
     }
 
@@ -282,33 +400,11 @@ void NativeAudioEngine::runPostResampleChain(float* outBuf, int outFrames) noexc
                 workL_[static_cast<std::size_t>(i)] = chunkInterleaved[i * 2];
                 workR_[static_cast<std::size_t>(i)] = chunkInterleaved[i * 2 + 1];
             }
-            float* chans[2] = {workL_.data(), workR_.data()};
-
-            // 3. M/S Parametric EQ + Bass/Treble tone shelves
-            peq_.processStereoInPlace(workL_.data(), workR_.data(), chunk);
-            // 4. ISO 226:2023 adaptive loudness
-            iso226_.processStereoInPlace(workL_.data(), workR_.data(), chunk);
-            // 5 & 6. Constant-power M/S Stereo Width + attenuation-only Balance
-            stereoWidth_.applyWidthAndBalanceStereoInPlace(
-                workL_.data(), workR_.data(), chunk, midGain, sideGain, balance
+            runPostResampleStepsPlanar(
+                2, workL_.data(), workR_.data(), chunk,
+                peq_, iso226_, stereoWidth_, reverb_, stereoWidthState_, revSnap,
+                midGain, sideGain, masterVol, balance
             );
-            // 7. True-stereo Dattorro Plate Reverb + Wet HPF
-            reverb_.processStereoInPlace(
-                workL_.data(), workR_.data(), chunk,
-                revSnap.parameters, revSnap.enabled, revSnap.flushCounter
-            );
-            // 8. Read-only post-DSP telemetry
-            float corr = 0.0f, sideMidDB = 0.0f;
-            bool activeSig = false;
-            stereoWidth_.accumulateTelemetry(chans, 2, 0, chunk, corr, activeSig, sideMidDB);
-            // 9. Post-reverb fade envelope
-            stereoWidth_.applyFadeEnvelopeInPlace(chans, 2, 0, chunk);
-            // 10. Smoothed Float master volume
-            stereoWidth_.applyMasterVolumeInPlace(chans, 2, 0, chunk, masterVol);
-            // 11. 0 dBFS channel-linked safety limiter
-            const float minLimiterGain = stereoWidth_.applyLinkedSafetyLimiterInPlace(chans, 2, 0, chunk);
-            stereoWidthState_.storeTelemetry(corr, activeSig, minLimiterGain, sideMidDB);
-
             for (int i = 0; i < chunk; ++i) {
                 chunkInterleaved[i * 2] = workL_[static_cast<std::size_t>(i)];
                 chunkInterleaved[i * 2 + 1] = workR_[static_cast<std::size_t>(i)];
@@ -317,22 +413,11 @@ void NativeAudioEngine::runPostResampleChain(float* outBuf, int outFrames) noexc
             for (int i = 0; i < chunk; ++i) {
                 workL_[static_cast<std::size_t>(i)] = chunkInterleaved[i];
             }
-            float* chans[1] = {workL_.data()};
-
-            peq_.processInPlace(chans, 1, 0, chunk);
-            iso226_.processInPlace(chans, 1, 0, chunk);
-            reverb_.processMonoInPlace(
-                workL_.data(), chunk,
-                revSnap.parameters, revSnap.enabled, revSnap.flushCounter
+            runPostResampleStepsPlanar(
+                1, workL_.data(), nullptr, chunk,
+                peq_, iso226_, stereoWidth_, reverb_, stereoWidthState_, revSnap,
+                midGain, sideGain, masterVol, balance
             );
-            float corr = 0.0f, sideMidDB = 0.0f;
-            bool activeSig = false;
-            stereoWidth_.accumulateTelemetry(chans, 1, 0, chunk, corr, activeSig, sideMidDB);
-            stereoWidth_.applyFadeEnvelopeInPlace(chans, 1, 0, chunk);
-            stereoWidth_.applyMasterVolumeInPlace(chans, 1, 0, chunk, masterVol);
-            const float minLimiterGain = stereoWidth_.applyLinkedSafetyLimiterInPlace(chans, 1, 0, chunk);
-            stereoWidthState_.storeTelemetry(corr, activeSig, minLimiterGain, sideMidDB);
-
             std::memcpy(chunkInterleaved, workL_.data(), static_cast<std::size_t>(chunk) * sizeof(float));
         }
 
