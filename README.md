@@ -27,18 +27,32 @@
 ## Screenshots
 
 <div align="center">
-<table>
-<tr>
-<td align="center" width="33%"><img src="assets/screenshots/levi_home.png" alt="Home" width="220"/><br/><sub><b>Home</b></sub></td>
-<td align="center" width="33%"><img src="assets/screenshots/levi_player.png" alt="Expressive Player" width="220"/><br/><sub><b>Player (48 kHz Opus · DSP)</b></sub></td>
-<td align="center" width="33%"><img src="assets/screenshots/levi_folders.png" alt="Folders and Opus badges" width="220"/><br/><sub><b>Folders &amp; Format Badges</b></sub></td>
-</tr>
-<tr>
-<td align="center" width="33%"><img src="assets/screenshots/levi_dsp_eq.png" alt="Native DSP Parametric M/S EQ" width="220"/><br/><sub><b>Parametric M/S EQ &amp; Telemetry</b></sub></td>
-<td align="center" width="33%"><img src="assets/screenshots/levi_dsp_reverb.png" alt="Native DSP Plate Reverb" width="220"/><br/><sub><b>Dattorro Plate Reverb</b></sub></td>
-<td align="center" width="33%"><img src="assets/screenshots/levi_presets_devices.png" alt="Presets and Devices" width="220"/><br/><sub><b>Presets &amp; Output Auto-Switch</b></sub></td>
-</tr>
-</table>
+
+<p>
+  <img src="assets/screenshots/levi_home.png" alt="Home" width="280">
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/screenshots/levi_player.png" alt="Player (48 kHz Opus · DSP)" width="280">
+</p>
+<p><sub><b>Home</b> &nbsp;·&nbsp; <b>Player (48 kHz Opus · DSP)</b></sub></p>
+
+<br>
+
+<p>
+  <img src="assets/screenshots/levi_dsp_eq.png" alt="Parametric M/S EQ & Telemetry" width="280">
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/screenshots/levi_dsp_reverb.png" alt="Dattorro Plate Reverb" width="280">
+</p>
+<p><sub><b>Parametric M/S EQ &amp; Telemetry</b> &nbsp;·&nbsp; <b>Dattorro Plate Reverb</b></sub></p>
+
+<br>
+
+<p>
+  <img src="assets/screenshots/levi_folders.png" alt="Folders & Format Badges" width="280">
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="assets/screenshots/levi_presets_devices.png" alt="Presets & Output Auto-Switch" width="280">
+</p>
+<p><sub><b>Folders &amp; Format Badges</b> &nbsp;·&nbsp; <b>Presets &amp; Output Auto-Switch</b></sub></p>
+
 </div>
 
 ## Download & Install
