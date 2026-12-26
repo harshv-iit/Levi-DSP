@@ -55,10 +55,41 @@
 
 </div>
 
+## DSP Signal Chain
+
+All DSP stages run in native C++ (`native_audio_engine.cpp`) on a fixed **48 kHz** internal pipeline. Native 48 kHz sources bypass `libsoxr` completely with a single deinterleave/interleave pass.
+
+```mermaid
+flowchart TD
+    S1["1. ReplayGain / Preamp (IEM-safe pending clamp)"] --> S2["2. libsoxr 48 kHz Resampler (bypassed at 48 kHz)"]
+    S2 --> S3["3. M/S Parametric EQ + Bass / Treble Tone Shelves"]
+    S3 --> S4["4. ISO 226:2023 Adaptive Loudness"]
+    S4 --> S5["5–6. Constant-Power M/S Stereo Width + Balance"]
+    S5 --> S7["7. True-Stereo Dattorro Plate Reverb + Wet HPF"]
+    S7 --> S8["8. Live Telemetry (Correlation, Side/Mid, Limiter GR)"]
+    S8 --> S9["9. Post-Reverb Fade Envelope"]
+    S9 --> S10["10. Smoothed Float Master Volume"]
+    S10 --> S11["11. 0 dBFS Channel-Linked Safety Limiter"]
+```
+
+## Levi DSP vs. Upstream Booming Music
+
+| Area | Upstream Booming Music (`v1.4.3`) | Levi DSP |
+| --- | --- | --- |
+| DSP engine | Android system / basic FX | Native C++ chain (M/S PEQ, ISO 226, stereo width, Dattorro reverb, Stage 11 limiter) |
+| Resampling | OS / AudioTrack default | `libsoxr` 48 kHz (HQ / VHQ, auto-bypass at 48 kHz) |
+| FLAC decoding | Platform `MediaCodec` | Bundled FFmpeg audio extension (avoids API 27 stutter & 24-bit failures) |
+| `.opus` on Android 8.1 | Ignored by `MediaStore.Audio` | Automatic `OpusFallbackScanner` + TagLib metadata cache |
+| Artwork & folders | Standard loading | Size-bucketed disk thumbnail cache, recursive folder covers, format badges |
+| Output presets | Single global state | Saved presets with Wired / USB / BT auto-switch |
+
 ## Download & Install
 
-1. Grab the latest signed APK from the **Releases** tab on this repository (`arm64-v8a` for most modern phones).
+1. Grab the latest signed APK from the **Releases** tab on this repository.
 2. If upgrading from a debug-signed build, uninstall the previous copy once before installing the signed release.
+
+> [!NOTE]
+> **ABI & Platform Support:** The `v1.4.3` release ships **`arm64-v8a` only** (`minSdk 26` / `targetSdk 36`, Android 8.0–16); no `armeabi-v7a` (32-bit) binary is included. Native 16 KB page-size alignment for Android 15/16+ devices has not yet been verified for this build.
 
 ## Credits
 

@@ -81,3 +81,6 @@ local.properties
 /.kotlin/
 
 get_weblate_translators.*
+
+# macOS
+.DS_Store
