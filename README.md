@@ -105,7 +105,7 @@ flowchart TD
 GNU General Public License - Version 3
 
 Copyright (C) 2025-2026 Christians Martínez Alvarado (upstream Booming Music)
-Copyright (C) 2026 Harshvardhan Banerjee (Levi DSP modifications)
+Copyright (C) 2026 Harshvardhan (Levi DSP modifications)
 ```
 
 See [LICENSE.txt](LICENSE.txt) for the full GPL-3.0 license text.
