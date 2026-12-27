@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/levi_dsp_icon.png" width="112" height="112" alt="Levi DSP icon" />
   <h1>Levi DSP</h1>
-  <p><strong>Precision audio DSP for Android, built on Booming Music with a native C++ engine and <code>libsoxr</code> 48 kHz resampling.</strong></p>
+  <p><strong>Precision audio DSP for Android with a native C++ engine and <code>libsoxr</code> 48 kHz resampling.</strong></p>
   <p>
     <a href="#download--install"><strong>⬇ Download Latest</strong></a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -76,14 +76,14 @@ flowchart TD
 
 ## Download & Install
 
-1. Grab the latest signed APK from the **Releases** tab on this repository.
+1. Grab the latest signed APK (`v1.4.3.1`) from the **Releases** tab on this repository.
 2. If upgrading from a debug-signed build, uninstall the previous copy once before installing the signed release.
 
 > [!IMPORTANT]
 > **MIUI / Xiaomi (Android 8.1):** When sideloading the signed APK directly, MIUI's custom package installer may block self-signed APKs unless **MIUI Optimization** is temporarily turned off in Developer Options for the install (you can turn it back on immediately afterward).
 
 > [!NOTE]
-> **ABI & Platform Support:** The `v1.4.3` release ships **`arm64-v8a` only** (`minSdk 26` / `targetSdk 36`, Android 8.0–16); no `armeabi-v7a` (32-bit) binary is included. Native 16 KB page-size alignment for Android 15/16+ devices has not yet been verified for this build.
+> **ABI & Platform Support:** Releases ship **`arm64-v8a` only** (`minSdk 26` / `targetSdk 36`, Android 8.0–16); no `armeabi-v7a` (32-bit) binary is included. Native 16 KB page-size alignment for Android 15/16+ devices has not yet been verified for this build.
 
 ---
 
