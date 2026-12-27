@@ -1,19 +1,19 @@
 <div align="center">
-
-<img src="assets/levi_dsp_icon.png" width="144" height="144" alt="Levi DSP icon">
-
-# Levi DSP
-
-### Precision audio DSP for Android. Built on Booming Music.
-
-**License:** [GPL-3.0](LICENSE.txt)
-
+  <img src="assets/levi_dsp_icon.png" width="112" height="112" alt="Levi DSP icon" />
+  <h1>Levi DSP</h1>
+  <p><strong>Precision audio DSP for Android, built on Booming Music with a native C++ engine and <code>libsoxr</code> 48 kHz resampling.</strong></p>
+  <p>
+    <a href="#download--install"><strong>⬇ Download Latest</strong></a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#dsp-signal-chain">DSP Engine</a> ·
+    <a href="#building-from-source">Build from Source</a>
+  </p>
+  <p><strong>Android 8.0+ (arm64-v8a)</strong> · <strong>Kotlin &amp; C++</strong> · <a href="LICENSE.txt"><strong>GPL-3.0</strong></a></p>
 </div>
 
-**Levi DSP** is a performance-tuned fork of Booming Music (`v1.4.3`, GPL-3.0) with a native C++ DSP engine, `libsoxr` 48 kHz resampling, FFmpeg FLAC decoding, Android 8.1 `.opus` fallback discovery, recursive folder artwork caching, and low-RAM scrolling optimizations.
+**Levi DSP** is a performance-tuned fork of Booming Music (`v1.4.3`, GPL-3.0) featuring a **native C++ DSP engine**, **`libsoxr` 48 kHz resampling**, **FFmpeg FLAC decoding**, **Android 8.1 `.opus` fallback discovery**, **recursive folder artwork caching**, and **low-RAM scrolling optimizations**.
 
-> [!IMPORTANT]
-> **MIUI / Xiaomi (Android 8.1):** When sideloading the signed APK directly, MIUI's custom package installer may block self-signed APKs unless **MIUI Optimization** is temporarily turned off in Developer Options for the install (you can turn it back on immediately afterward).
+---
 
 ## Key Features
 
@@ -24,36 +24,23 @@
 - **Format Badges & Smooth Caching** — Inline codec/bitrate badges (`OPUS`, etc.) backed by a bounded, size-bucketed disk thumbnail cache with async writes.
 - **Full Booming Music Core** — Material You theming, synced lyrics, tag editor, playlists, folder blacklist/whitelist, and gapless playback.
 
+---
+
 ## Screenshots
 
-<div align="center">
+| Home | Player (48 kHz Opus · DSP) |
+| :---: | :---: |
+| <img src="assets/screenshots/levi_home.png" alt="Home" width="280"> | <img src="assets/screenshots/levi_player.png" alt="Player (48 kHz Opus · DSP)" width="280"> |
 
-<p>
-  <img src="assets/screenshots/levi_home.png" alt="Home" width="280">
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/screenshots/levi_player.png" alt="Player (48 kHz Opus · DSP)" width="280">
-</p>
-<p><sub><b>Home</b> &nbsp;·&nbsp; <b>Player (48 kHz Opus · DSP)</b></sub></p>
+| Parametric M/S EQ & Telemetry | Dattorro Plate Reverb |
+| :---: | :---: |
+| <img src="assets/screenshots/levi_dsp_eq.png" alt="Parametric M/S EQ & Telemetry" width="280"> | <img src="assets/screenshots/levi_dsp_reverb.png" alt="Dattorro Plate Reverb" width="280"> |
 
-<br>
+| Folders & Format Badges | Presets & Output Auto-Switch |
+| :---: | :---: |
+| <img src="assets/screenshots/levi_folders.png" alt="Folders & Format Badges" width="280"> | <img src="assets/screenshots/levi_presets_devices.png" alt="Presets & Output Auto-Switch" width="280"> |
 
-<p>
-  <img src="assets/screenshots/levi_dsp_eq.png" alt="Parametric M/S EQ & Telemetry" width="280">
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/screenshots/levi_dsp_reverb.png" alt="Dattorro Plate Reverb" width="280">
-</p>
-<p><sub><b>Parametric M/S EQ &amp; Telemetry</b> &nbsp;·&nbsp; <b>Dattorro Plate Reverb</b></sub></p>
-
-<br>
-
-<p>
-  <img src="assets/screenshots/levi_folders.png" alt="Folders & Format Badges" width="280">
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/screenshots/levi_presets_devices.png" alt="Presets & Output Auto-Switch" width="280">
-</p>
-<p><sub><b>Folders &amp; Format Badges</b> &nbsp;·&nbsp; <b>Presets &amp; Output Auto-Switch</b></sub></p>
-
-</div>
+---
 
 ## DSP Signal Chain
 
@@ -72,24 +59,33 @@ flowchart TD
     S10 --> S11["11. 0 dBFS Channel-Linked Safety Limiter"]
 ```
 
+---
+
 ## Levi DSP vs. Upstream Booming Music
 
 | Area | Upstream Booming Music (`v1.4.3`) | Levi DSP |
-| --- | --- | --- |
-| DSP engine | Android system / basic FX | Native C++ chain (M/S PEQ, ISO 226, stereo width, Dattorro reverb, Stage 11 limiter) |
-| Resampling | OS / AudioTrack default | `libsoxr` 48 kHz (HQ / VHQ, auto-bypass at 48 kHz) |
-| FLAC decoding | Platform `MediaCodec` | Bundled FFmpeg audio extension (avoids API 27 stutter & 24-bit failures) |
-| `.opus` on Android 8.1 | Ignored by `MediaStore.Audio` | Automatic `OpusFallbackScanner` + TagLib metadata cache |
-| Artwork & folders | Standard loading | Size-bucketed disk thumbnail cache, recursive folder covers, format badges |
-| Output presets | Single global state | Saved presets with Wired / USB / BT auto-switch |
+| :--- | :--- | :--- |
+| **DSP engine** | Android system / basic FX | Native C++ chain (M/S PEQ, ISO 226, stereo width, Dattorro reverb, Stage 11 limiter) |
+| **Resampling** | OS / AudioTrack default | `libsoxr` 48 kHz (HQ / VHQ, auto-bypass at 48 kHz) |
+| **FLAC decoding** | Platform `MediaCodec` | Bundled FFmpeg audio extension (avoids API 27 stutter & 24-bit failures) |
+| **`.opus` on Android 8.1** | Ignored by `MediaStore.Audio` | Automatic `OpusFallbackScanner` + TagLib metadata cache |
+| **Artwork & folders** | Standard loading | Size-bucketed disk thumbnail cache, recursive folder covers, format badges |
+| **Output presets** | Single global state | Saved presets with Wired / USB / BT auto-switch |
+
+---
 
 ## Download & Install
 
 1. Grab the latest signed APK from the **Releases** tab on this repository.
 2. If upgrading from a debug-signed build, uninstall the previous copy once before installing the signed release.
 
+> [!IMPORTANT]
+> **MIUI / Xiaomi (Android 8.1):** When sideloading the signed APK directly, MIUI's custom package installer may block self-signed APKs unless **MIUI Optimization** is temporarily turned off in Developer Options for the install (you can turn it back on immediately afterward).
+
 > [!NOTE]
 > **ABI & Platform Support:** The `v1.4.3` release ships **`arm64-v8a` only** (`minSdk 26` / `targetSdk 36`, Android 8.0–16); no `armeabi-v7a` (32-bit) binary is included. Native 16 KB page-size alignment for Android 15/16+ devices has not yet been verified for this build.
+
+---
 
 ## Building from Source
 
@@ -112,6 +108,15 @@ sh gradlew :app:assembleFdroidRelease -PdevArm64Only=true -x lintVitalAnalyzeFdr
 
 The output APK is written to `app/build/outputs/apk/fdroid/release/` (or `debug/`).
 
+---
+
+## Related Projects
+
+- **PowerDSP** — Native macOS audiophile music player built in pure Swift with a lock-free 64-bit DSP engine and zero external dependencies.
+- **[SystemWideDSP](https://github.com/harshv-iit/SystemWideDSP)** — Driverless system-wide audio DSP for macOS and Android (32-band PEQ, M/S width, BS2B crossfeed, Dattorro plate reverb).
+
+---
+
 ## Credits
 
 <p align="left">
@@ -120,9 +125,11 @@ The output APK is written to `app/build/outputs/apk/fdroid/release/` (or `debug/
 </p>
 <br clear="left">
 
+---
+
 ## License
 
-```
+```text
 GNU General Public License - Version 3
 
 Copyright (C) 2025-2026 Christians Martínez Alvarado (upstream Booming Music)
