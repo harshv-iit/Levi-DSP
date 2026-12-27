@@ -58,7 +58,7 @@ object OpusFallbackScanner {
     private const val MAX_SCAN_DEPTH_VOLUME_ROOT = 4
     private const val MAX_SCAN_DEPTH_MEDIA_PARENT = 2
     private const val MAX_SCAN_DEPTH_WHITELIST = 5
-    private const val MAX_FILES_PER_SCAN = 2000
+    private const val MAX_FILES_PER_SCAN = 20000
 
     private val STANDARD_MUSIC_SUBDIRS = arrayOf("Music", "Download", "Downloads", "Audio", "Podcasts")
 
